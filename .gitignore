@@ -5,3 +5,4 @@ __pycache__/
 *.txt
 .venv/
 .humanize/
+cc_fuse_docs/
