@@ -217,10 +217,30 @@ def fp4_quantize_with_amax(
     return (packed, sf, amax_scale[0], amax_scale[1])
 
 
+def query_actual_route(
+    x: torch.Tensor,
+    *,
+    test_max_active_blocks: int = 0,
+) -> str:
+    """Query the actual C++ fused-vs-fallback route by calling fp4_quantize_fused.
+
+    This invokes the real C++ op and reads the route flag (amaxScale[2]):
+    1.0 = fused kernel was launched, 0.0 = fell back to split path.
+
+    Unlike resolve_quantize_path (a Python-side heuristic), this reflects
+    the actual C++ occupancy gate and SM version check.
+    """
+    _packed, _sf, amax_scale = torch.ops.tllm_linear_lite.fp4_quantize_fused(
+        x, 16, False, True, 0, _TLLM_QUANT_RANGE, 1e-12, test_max_active_blocks,
+    )
+    return "fused" if amax_scale[2].item() > 0.5 else "fallback"
+
+
 __all__ = [
     "FOUROVERSIX_AVAILABLE",
     "fp4_quantize",
     "fp4_quantize_with_amax",
     "resolve_quantize_path",
+    "query_actual_route",
     "calculate_nvfp4_global_scale",
 ]
