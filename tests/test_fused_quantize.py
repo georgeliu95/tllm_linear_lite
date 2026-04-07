@@ -183,17 +183,30 @@ def test_scale_rule_guard():
 
 
 def test_fp4_quantize_internal_fused():
-    """AC-1: fp4_quantize(global_scale=None, static_6) uses fused path internally.
+    """AC-1: fp4_quantize(global_scale=None, static_6) uses fused path for large tensors.
 
-    Verify bit-exact match with the explicit fused path.
+    Verify bit-exact match with the explicit fused path. Uses a shape above
+    the 20M element threshold where fused routing is enabled.
     """
-    x = torch.randn(256, 6144, dtype=torch.bfloat16, device="cuda")
-    # Default fp4_quantize with global_scale=None should use fused path
+    x = torch.randn(4096, 6144, dtype=torch.bfloat16, device="cuda")
+    # Default fp4_quantize with global_scale=None should use fused path (>20M elements)
     packed_default, sf_default = fp4_quantize(x, scale_rule="static_6")
     # Explicit fused path
     packed_fused, sf_fused, _, _ = fp4_quantize_with_amax(x, scale_rule="static_6")
     assert torch.equal(packed_default, packed_fused), "fp4_quantize should use fused path internally"
     assert torch.equal(sf_default, sf_fused), "SF mismatch between fp4_quantize and fused"
+
+
+def test_fp4_quantize_small_uses_split():
+    """AC-5: Small tensors below threshold use split path (no regression)."""
+    x = torch.randn(1024, 6144, dtype=torch.bfloat16, device="cuda")
+    # Should use split path (6.3M < 20M threshold)
+    packed, sf = fp4_quantize(x, scale_rule="static_6")
+    # Verify correctness against cuda_prologue reference
+    amax_ref, gs_ref = cuda_prologue(x, quant_range=2688.0)
+    packed_ref, sf_ref = fp4_quantize(x, global_scale=gs_ref.unsqueeze(0))
+    assert torch.equal(packed, packed_ref)
+    assert torch.equal(sf, sf_ref)
 
 
 if __name__ == "__main__":

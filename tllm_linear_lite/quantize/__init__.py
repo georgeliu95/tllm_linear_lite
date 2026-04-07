@@ -105,10 +105,14 @@ def fp4_quantize(
         is_adaptive = scale_rule_int != 0
         quant_range = _FOUROVERSIX_QUANT_RANGE if is_adaptive else _TLLM_QUANT_RANGE
 
-        # Fast path: use fused kernel when global_scale is not provided and
-        # scale_rule is static_6. Avoids the host-sync from .item() and
-        # eliminates a separate prologue kernel launch on SM100+.
-        if global_scale is None and scale_rule == "static_6":
+        # Fast path: use fused kernel when global_scale is not provided,
+        # scale_rule is static_6, and the tensor is large enough for the
+        # grid barrier overhead to be outweighed by L2 reuse benefit.
+        # Below ~20M elements, the separate prologue+quantize path is
+        # faster due to lower barrier overhead.
+        _FUSED_ELEM_THRESHOLD = 20 * 1024 * 1024
+        if (global_scale is None and scale_rule == "static_6"
+                and x.numel() >= _FUSED_ELEM_THRESHOLD):
             packed, sf, _amax_scale = torch.ops.tllm_linear_lite.fp4_quantize_fused(
                 x, 16, False, swizzled, 0, quant_range, 1e-12, 0,
             )

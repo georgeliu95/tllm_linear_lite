@@ -376,7 +376,7 @@ class NVFP4DynamicLinear(nn.Module):
             # Fused kernel wins when data is large enough for L2 reuse to
             # outweigh the grid barrier overhead. Below ~4M elements the
             # barrier cost dominates and the separate path is faster.
-            _FUSED_ELEM_THRESHOLD = 4 * 1024 * 1024
+            _FUSED_ELEM_THRESHOLD = 20 * 1024 * 1024  # ~20M elements
             if (self.scale_rule == "static_6" and is_sm100_plus
                     and x.numel() >= _FUSED_ELEM_THRESHOLD):
                 # Fused path (SM100+ only): single kernel computes amax + quantize.
