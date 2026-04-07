@@ -6,3 +6,5 @@ __pycache__/
 .venv/
 .humanize/
 cc_fuse_docs/
+build/
+.pytest_cache/
