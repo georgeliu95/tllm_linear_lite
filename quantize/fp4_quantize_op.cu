@@ -34,6 +34,7 @@
 
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 
 #include <cstdint>
@@ -423,6 +424,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
     TORCH_CHECK(!sfUseUE8M0, "Fused quantize does not support UE8M0 scale factors");
     TORCH_CHECK(sfVecSize == 16, "Fused quantize requires sfVecSize=16");
     TORCH_CHECK(scaleRule == 0, "Fused quantize currently supports only static_6 (scaleRule=0)");
+
+    // Ensure CUDA context is on the input tensor's device (multi-GPU safety).
+    at::cuda::CUDAGuard device_guard(self.device());
 
     auto const& inputShape = self.sizes();
     auto const rank = inputShape.size();
