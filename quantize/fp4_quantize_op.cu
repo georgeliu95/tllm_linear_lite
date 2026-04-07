@@ -393,6 +393,196 @@ at::Tensor calculate_global_amax(
 }
 
 // ---------------------------------------------------------------------------
+// fp4_quantize_fused
+// ---------------------------------------------------------------------------
+
+/// Fused prologue + quantize: single kernel computes amax + global_scale + FP4 quantize.
+/// Returns (fp4_packed, scale_factors, [amax, global_scale]).
+/// Falls back to separate kernels if occupancy is insufficient.
+///
+/// @param self               Input tensor [*, K], fp16/bf16
+/// @param sfVecSize          Scale factor vector size (must be 16)
+/// @param sfUseUE8M0         Must be false (fused only supports NVFP4)
+/// @param isSfSwizzledLayout Scale factor layout
+/// @param scaleRule          0=static_6, 1=MSE, 2=MAE, 3=ABS_MAX
+/// @param quantRange         2688.0 for NVFP4, 1536.0 for adaptive
+/// @param eps                Floor for amax (default 1e-12)
+/// @param testMaxActiveBlocks Debug: if > 0, override occupancy check (forces fallback when 1)
+std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
+    at::Tensor const& self,
+    int64_t sfVecSize,
+    bool sfUseUE8M0,
+    bool isSfSwizzledLayout,
+    int64_t scaleRule,
+    double quantRange,
+    double eps,
+    int64_t testMaxActiveBlocks)
+{
+    CHECK_TH_CUDA(self);
+    CHECK_CONTIGUOUS(self);
+    TORCH_CHECK(!sfUseUE8M0, "Fused quantize does not support UE8M0 scale factors");
+    TORCH_CHECK(sfVecSize == 16, "Fused quantize requires sfVecSize=16");
+    TORCH_CHECK(scaleRule == 0, "Fused quantize currently supports only static_6 (scaleRule=0)");
+
+    auto const& inputShape = self.sizes();
+    auto const rank = inputShape.size();
+    TORCH_CHECK(rank >= 2, "Input must be >= 2D tensor.");
+
+    int64_t m = 1;
+    for (size_t i = 0; i < rank - 1; i++)
+    {
+        m *= inputShape[i];
+    }
+    auto const k = inputShape[rank - 1];
+    TORCH_CHECK(k % sfVecSize == 0, "Last dimension must be divisible by sfVecSize");
+
+    // Output tensors
+    std::vector<int64_t> outputShape(inputShape.begin(), inputShape.end());
+    outputShape[rank - 1] = k / 2;
+    at::Tensor valueE2M1 = at::empty(outputShape, self.options().dtype(FLOAT4_E2M1X2));
+
+    auto const layout = isSfSwizzledLayout
+        ? tensorrt_llm::QuantizationSFLayout::SWIZZLED
+        : tensorrt_llm::QuantizationSFLayout::LINEAR;
+
+    int64_t SFSize = isSfSwizzledLayout
+        ? tensorrt_llm::computeSwizzledLayoutSFSize(m, k / sfVecSize)
+        : tensorrt_llm::computeLinearLayoutSFSize(m, k / sfVecSize);
+    at::Tensor scaleFP8SF = at::empty({SFSize}, self.options().dtype(SF_DTYPE));
+
+    // Global scale output: [amax, global_scale]
+    at::Tensor amaxScale = at::empty({2}, self.options().dtype(torch::kFloat32));
+
+    thread_local int const mMultiProcessorCount = tensorrt_llm::common::getMultiProcessorCount();
+    auto stream = at::cuda::getCurrentCUDAStream(self.get_device()).stream();
+
+    // Workspace: cached per (device, stream) to avoid repeated CUDA allocations.
+    // Keying by stream prevents concurrent multi-stream races on the same
+    // barrier/control buffers. Within a single stream, calls are serialized
+    // by CUDA stream ordering, so reuse is safe.
+    int numBlocksForM = isSfSwizzledLayout ? PadUpFn(m, 128) : static_cast<int>(m);
+    int blockX = std::min(static_cast<int>(k / 16), 512);
+    int numBlocksPerSM = std::max(1, 2048 / blockX);
+    int gridX = std::min(numBlocksForM, mMultiProcessorCount * numBlocksPerSM);
+
+    struct FusedWorkspace {
+        at::Tensor blockMaxBuf;
+        at::Tensor retirementCount;
+        at::Tensor readyFlag;
+        int capacity = 0;
+    };
+    // Key: (device_index, stream_raw_ptr). Using a struct avoids bit-aliasing
+    // that would occur with bitwise-OR of device into stream pointer.
+    struct WsKey {
+        int device;
+        uintptr_t stream;
+        bool operator==(WsKey const& o) const { return device == o.device && stream == o.stream; }
+    };
+    struct WsKeyHash {
+        size_t operator()(WsKey const& k) const {
+            return std::hash<int>()(k.device) ^ (std::hash<uintptr_t>()(k.stream) << 1);
+        }
+    };
+    // Thread-local prevents cross-thread aliasing.
+    thread_local std::unordered_map<WsKey, FusedWorkspace, WsKeyHash> ws_cache;
+
+    int currentDevice = self.get_device();
+    WsKey wsKey{currentDevice, reinterpret_cast<uintptr_t>(stream)};
+    auto& ws = ws_cache[wsKey];
+
+    if (ws.capacity < gridX)
+    {
+        auto opts = at::TensorOptions().device(self.device()).dtype(torch::kFloat32);
+        ws.blockMaxBuf = at::empty({gridX}, opts);
+        ws.retirementCount = at::empty({1}, opts.dtype(torch::kInt32));
+        ws.readyFlag = at::empty({1}, opts.dtype(torch::kInt32));
+        ws.capacity = gridX;
+    }
+
+    // Zero control state on the launch stream (blockMaxBuf doesn't need zeroing).
+    TORCH_CHECK(cudaMemsetAsync(ws.retirementCount.data_ptr<int>(), 0, sizeof(int), stream) == cudaSuccess);
+    TORCH_CHECK(cudaMemsetAsync(ws.readyFlag.data_ptr<int>(), 0, sizeof(int), stream) == cudaSuccess);
+
+    bool fusedTaken = false;
+
+#define TRY_FUSED_LAUNCH(T)                                                                        \
+    fusedTaken = tensorrt_llm::kernels::invokeFusedPrologueQuantization<T, 16>(                    \
+        m, k, reinterpret_cast<T const*>(self.data_ptr()),                                         \
+        static_cast<float>(quantRange), static_cast<float>(eps),                                   \
+        reinterpret_cast<int64_t*>(valueE2M1.data_ptr()),                                          \
+        reinterpret_cast<int32_t*>(scaleFP8SF.data_ptr()),                                         \
+        sfUseUE8M0, layout, mMultiProcessorCount,                                                  \
+        ws.blockMaxBuf.data_ptr<float>(), ws.retirementCount.data_ptr<int>(),                        \
+        amaxScale.data_ptr<float>(), ws.readyFlag.data_ptr<int>(),                                 \
+        stream, static_cast<int>(testMaxActiveBlocks))
+
+    if (self.scalar_type() == at::ScalarType::Half)
+    {
+        TRY_FUSED_LAUNCH(half);
+    }
+    else if (self.scalar_type() == at::ScalarType::BFloat16)
+    {
+#ifdef ENABLE_BF16
+        TRY_FUSED_LAUNCH(__nv_bfloat16);
+#else
+        TORCH_CHECK(false, "BFloat16 support not enabled at build time.");
+#endif
+    }
+    else
+    {
+        TORCH_CHECK(false, "fp4_quantize_fused only supports fp16/bf16 input.");
+    }
+
+#undef TRY_FUSED_LAUNCH
+
+    if (!fusedTaken)
+    {
+        // Fallback: use per-stream workspace for amax, then separate quantize.
+        // Avoids the static-buffer calculate_global_amax to prevent multi-stream races.
+        int fallbackGridX = std::min(static_cast<int>(m), mMultiProcessorCount * 4);
+        if (ws.capacity < fallbackGridX)
+        {
+            auto opts = at::TensorOptions().device(self.device()).dtype(torch::kFloat32);
+            ws.blockMaxBuf = at::empty({fallbackGridX}, opts);
+            ws.retirementCount = at::empty({1}, opts.dtype(torch::kInt32));
+            ws.readyFlag = at::empty({1}, opts.dtype(torch::kInt32));
+            ws.capacity = fallbackGridX;
+        }
+        TORCH_CHECK(cudaMemsetAsync(ws.retirementCount.data_ptr<int>(), 0, sizeof(int), stream) == cudaSuccess);
+
+        if (self.scalar_type() == at::ScalarType::Half)
+        {
+            tensorrt_llm::kernels::computeGlobalAmax<half>(
+                m, k, reinterpret_cast<half const*>(self.data_ptr()),
+                ws.blockMaxBuf.data_ptr<float>(), amaxScale.data_ptr<float>(),
+                ws.retirementCount.data_ptr<int>(),
+                static_cast<float>(quantRange), static_cast<float>(eps),
+                mMultiProcessorCount, stream);
+        }
+        else if (self.scalar_type() == at::ScalarType::BFloat16)
+        {
+#ifdef ENABLE_BF16
+            tensorrt_llm::kernels::computeGlobalAmax<__nv_bfloat16>(
+                m, k, reinterpret_cast<__nv_bfloat16 const*>(self.data_ptr()),
+                ws.blockMaxBuf.data_ptr<float>(), amaxScale.data_ptr<float>(),
+                ws.retirementCount.data_ptr<int>(),
+                static_cast<float>(quantRange), static_cast<float>(eps),
+                mMultiProcessorCount, stream);
+#endif
+        }
+
+        // amaxScale[1] now contains global_scale = quantRange / amax
+        at::Tensor globalScaleTensor = amaxScale.slice(0, 1, 2);  // view of slot [1]
+
+        auto [packedFallback, sfFallback] = fp4_quantize(
+            self, globalScaleTensor, sfVecSize, sfUseUE8M0, isSfSwizzledLayout, 1, scaleRule);
+        return {packedFallback, sfFallback, amaxScale};
+    }
+
+    return {valueE2M1, scaleFP8SF, amaxScale};
+}
+
+// ---------------------------------------------------------------------------
 // Op registration
 // ---------------------------------------------------------------------------
 
@@ -404,6 +594,11 @@ TORCH_LIBRARY_FRAGMENT(tllm_linear_lite, m)
         "int kernelVersion=1, int scaleRule=0) -> (Tensor, Tensor)");
     m.def("calculate_nvfp4_global_scale(Tensor input, Tensor? tokensPerBatch) -> Tensor");
     m.def("calculate_global_amax(Tensor input, float quantRange=0.0, float eps=1e-12) -> Tensor");
+    m.def(
+        "fp4_quantize_fused(Tensor input, int sfVecSize, "
+        "bool sfUseUE8M0=False, bool isSfSwizzledLayout=True, "
+        "int scaleRule=0, float quantRange=2688.0, float eps=1e-12, "
+        "int testMaxActiveBlocks=0) -> (Tensor, Tensor, Tensor)");
 }
 
 TORCH_LIBRARY_IMPL(tllm_linear_lite, CUDA, m)
@@ -411,4 +606,5 @@ TORCH_LIBRARY_IMPL(tllm_linear_lite, CUDA, m)
     m.impl("fp4_quantize", &fp4_quantize);
     m.impl("calculate_nvfp4_global_scale", &calculate_nvfp4_global_scale);
     m.impl("calculate_global_amax", &calculate_global_amax);
+    m.impl("fp4_quantize_fused", &fp4_quantize_fused);
 }

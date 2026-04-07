@@ -450,7 +450,100 @@ template void computeGlobalAmax<__nv_bfloat16>(int m, int n, __nv_bfloat16 const
      float const* SFScale, int64_t* output, int32_t* SFOuput, bool useUE8M0, QuantizationSFLayout layout,
      int multiProcessorCount, cudaStream_t stream, int kernelVersion, int scaleRule);
  #endif
- 
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+// Fused Prologue + Quantization launcher
+
+template <typename T, int SF_VEC_SIZE>
+bool invokeFusedPrologueQuantization(
+    int m, int n, T const* input,
+    float quantRange, float eps,
+    int64_t* output, int32_t* SFOutput,
+    bool useUE8M0, QuantizationSFLayout layout,
+    int multiProcessorCount,
+    float* blockMaxBuf, int* retirementCount, float* globalScaleOut, int* readyFlag,
+    cudaStream_t stream,
+    int testMaxActiveBlocks)
+{
+    // Eligibility: only FP16/BF16, SF_VEC_SIZE==16, no UE8M0, SM100+ only
+    if constexpr (SF_VEC_SIZE != 16)
+        return false;
+    if (useUE8M0)
+        return false;
+
+    // Runtime arch check: fused kernel requires SM100+ (PTX e2m1 instructions).
+    // On pre-SM100, the kernel body is empty (#ifdef __CUDA_ARCH__ >= 1000).
+    {
+        int deviceId = 0;
+        cudaGetDevice(&deviceId);
+        int major = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, deviceId);
+        if (major < 10)
+            return false;
+    }
+
+    int numBlocksForM = layout == QuantizationSFLayout::SWIZZLED ? PadUpFn(m, 128) : m;
+    dim3 block(std::min(int(n / CVT_OPT_ELTS_PER_THREAD), 512));
+    int const numBlocksPerSM = std::max(1u, 2048u / block.x);
+    dim3 grid(std::min(numBlocksForM, multiProcessorCount * numBlocksPerSM));
+
+    // Occupancy safety gate: ensure full-grid residency for spin-wait barrier.
+    auto* kernelFunc = &fused_prologue_quantize_v1<BlockScaleQuantizationType::FP16_TO_FP4, T, SF_VEC_SIZE, false>;
+    int maxActiveBlocksPerSM = 0;
+    if (testMaxActiveBlocks > 0)
+    {
+        maxActiveBlocksPerSM = testMaxActiveBlocks;
+    }
+    else
+    {
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&maxActiveBlocksPerSM, kernelFunc, block.x, 0);
+    }
+    if (maxActiveBlocksPerSM * multiProcessorCount < static_cast<int>(grid.x))
+    {
+        return false;  // Fall back to separate kernels.
+    }
+
+    // Launch fused kernel via cudaLaunchKernelEx with PDL support.
+    cudaLaunchConfig_t config;
+    config.gridDim = grid;
+    config.blockDim = block;
+    config.dynamicSmemBytes = 0;
+    config.stream = stream;
+    cudaLaunchAttribute attrs[1];
+    attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attrs[0].val.programmaticStreamSerializationAllowed = tensorrt_llm::common::getEnvEnablePDL();
+    config.numAttrs = 1;
+    config.attrs = attrs;
+
+    TLLM_CUDA_CHECK(cudaLaunchKernelEx(&config, kernelFunc,
+        m, n, n, input,
+        quantRange, eps,
+        reinterpret_cast<uint32_t*>(output), reinterpret_cast<uint32_t*>(SFOutput), layout,
+        blockMaxBuf, retirementCount, globalScaleOut, readyFlag));
+
+    return true;
+}
+
+// Explicit instantiations for fused launcher.
+template bool invokeFusedPrologueQuantization<half, 16>(
+    int m, int n, half const* input,
+    float quantRange, float eps,
+    int64_t* output, int32_t* SFOutput,
+    bool useUE8M0, QuantizationSFLayout layout,
+    int multiProcessorCount,
+    float* blockMaxBuf, int* retirementCount, float* globalScaleOut, int* readyFlag,
+    cudaStream_t stream, int testMaxActiveBlocks);
+#ifdef ENABLE_BF16
+template bool invokeFusedPrologueQuantization<__nv_bfloat16, 16>(
+    int m, int n, __nv_bfloat16 const* input,
+    float quantRange, float eps,
+    int64_t* output, int32_t* SFOutput,
+    bool useUE8M0, QuantizationSFLayout layout,
+    int multiProcessorCount,
+    float* blockMaxBuf, int* retirementCount, float* globalScaleOut, int* readyFlag,
+    cudaStream_t stream, int testMaxActiveBlocks);
+#endif
+
  } // namespace kernels
  
  TRTLLM_NAMESPACE_END

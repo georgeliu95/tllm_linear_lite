@@ -111,6 +111,21 @@ void computeGlobalAmax(int m, int n, T const* input,
     float quantRange, float eps,
     int multiProcessorCount, cudaStream_t stream = 0);
 
+/// Fused prologue + quantization: single kernel computes amax → global_scale → FP4 quantize.
+/// Returns true if the fused path was taken, false if it fell back to separate kernels.
+/// Workspace (blockMaxBuf, retirementCount, readyFlag, globalScaleOut) must be pre-allocated.
+/// retirementCount and readyFlag must be zeroed via cudaMemsetAsync before launch.
+template <typename T, int SF_VEC_SIZE = 16>
+bool invokeFusedPrologueQuantization(
+    int m, int n, T const* input,
+    float quantRange, float eps,
+    int64_t* output, int32_t* SFOutput,
+    bool useUE8M0, QuantizationSFLayout layout,
+    int multiProcessorCount,
+    float* blockMaxBuf, int* retirementCount, float* globalScaleOut, int* readyFlag,
+    cudaStream_t stream = 0,
+    int testMaxActiveBlocks = 0);
+
 } // namespace kernels
- 
+
  TRTLLM_NAMESPACE_END

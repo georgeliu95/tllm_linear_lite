@@ -145,8 +145,43 @@ def calculate_nvfp4_global_scale(
     return torch.ops.tllm_linear_lite.calculate_nvfp4_global_scale(x, tokens_per_batch)
 
 
+def fp4_quantize_with_amax(
+    x: torch.Tensor,
+    *,
+    scale_rule: str = "static_6",
+    swizzled: bool = True,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    FP4 quantize with fused amax computation.
+
+    Returns (packed_fp4, scale_factors, amax, global_scale).
+    Uses a single fused CUDA kernel when possible, falling back to
+    separate prologue + quantize otherwise.
+
+    Args:
+        x: Input tensor (2D, bfloat16 or float16, CUDA).
+        scale_rule: Block scale selection rule (currently only "static_6").
+        swizzled: Scale factor layout.
+
+    Returns:
+        Tuple of (packed_fp4, scale_factors, amax, global_scale).
+        amax and global_scale are scalar float32 CUDA tensors (no sync).
+    """
+    if scale_rule != "static_6":
+        raise ValueError(
+            f"fp4_quantize_with_amax currently only supports scale_rule='static_6', "
+            f"got {scale_rule!r}. Use fp4_quantize() for adaptive rules."
+        )
+
+    packed, sf, amax_scale = torch.ops.tllm_linear_lite.fp4_quantize_fused(
+        x, 16, False, swizzled, 0, _TLLM_QUANT_RANGE, 1e-12, 0,
+    )
+    return (packed, sf, amax_scale[0], amax_scale[1])
+
+
 __all__ = [
     "FOUROVERSIX_AVAILABLE",
     "fp4_quantize",
+    "fp4_quantize_with_amax",
     "calculate_nvfp4_global_scale",
 ]
