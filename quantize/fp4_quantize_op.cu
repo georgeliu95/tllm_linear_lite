@@ -128,7 +128,8 @@ std::tuple<at::Tensor, at::Tensor> fp4_quantize(
 
     at::Tensor scaleFP8SF = at::empty({SFSize}, self.options().dtype(SF_DTYPE));
 
-    thread_local int const mMultiProcessorCount = tensorrt_llm::common::getMultiProcessorCount();
+    int mMultiProcessorCount = 0;
+    cudaDeviceGetAttribute(&mMultiProcessorCount, cudaDevAttrMultiProcessorCount, self.get_device());
 
     auto const layout = isSfSwizzledLayout
         ? tensorrt_llm::QuantizationSFLayout::SWIZZLED

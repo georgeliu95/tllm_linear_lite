@@ -370,7 +370,10 @@ class NVFP4DynamicLinear(nn.Module):
             tensor on the same device.
         """
         if self.quant_backend == "tllm":
-            if self.scale_rule == "static_6" and _is_blackwell_sm():
+            # Check SM version on the tensor's device (not current_device).
+            props = torch.cuda.get_device_properties(x.device)
+            is_sm100_plus = props.major >= 10
+            if self.scale_rule == "static_6" and is_sm100_plus:
                 # Fused path (SM100+ only): single kernel computes amax + quantize.
                 # Falls back internally if occupancy is insufficient.
                 act_fp4, act_sf, act_amax, _gs = fp4_quantize_with_amax(
