@@ -44,9 +44,11 @@ import torch.nn as nn
 from tllm_linear_lite.quantize import (
     FOUROVERSIX_AVAILABLE,
     fp4_quantize,
+    fp4_quantize_with_amax,
     _SCALE_RULE_MAP,
     _TLLM_QUANT_RANGE,
     _FOUROVERSIX_QUANT_RANGE,
+    _FUSED_ELEM_THRESHOLD,
 )
 from tllm_linear_lite.amax import triton_amax, cuda_prologue
 from tllm_linear_lite.nvfp4_gemm import nvfp4_gemm, _is_blackwell_sm
@@ -369,22 +371,29 @@ class NVFP4DynamicLinear(nn.Module):
             tensor on the same device.
         """
         if self.quant_backend == "tllm":
-            # The split path (triton_amax / cuda_prologue + fp4_quantize) is
-            # faster here than the fused kernel because triton_amax is more
-            # efficient than the fused kernel's Phase 1 amax for large tensors,
-            # and the split path already avoids host sync. The fused path
-            # benefits fp4_quantize() callers who would otherwise do .item().
-            if x.numel() >= _TRITON_AMAX_THRESHOLD:
-                act_amax = triton_amax(x).float().clamp_min(_EPS)
-                act_gs = self.quant_range / act_amax
-            else:
-                act_amax, act_gs = cuda_prologue(
-                    x, quant_range=self.quant_range, eps=_EPS,
+            props = torch.cuda.get_device_properties(x.device)
+            is_sm100_plus = props.major >= 10
+            if (self.scale_rule == "static_6" and is_sm100_plus
+                    and x.numel() >= _FUSED_ELEM_THRESHOLD):
+                # Fused path: single kernel computes amax + quantize.
+                # Measured win for shapes >= 30M elements on B200.
+                act_fp4, act_sf, act_amax, _gs = fp4_quantize_with_amax(
+                    x, scale_rule=self.scale_rule, swizzled=True,
                 )
-            act_fp4, act_sf = fp4_quantize(
-                x, global_scale=act_gs, swizzled=True,
-                scale_rule=self.scale_rule,
-            )
+            else:
+                # Split path: triton_amax/cuda_prologue + fp4_quantize.
+                # Faster for smaller shapes and non-static_6 rules.
+                if x.numel() >= _TRITON_AMAX_THRESHOLD:
+                    act_amax = triton_amax(x).float().clamp_min(_EPS)
+                    act_gs = self.quant_range / act_amax
+                else:
+                    act_amax, act_gs = cuda_prologue(
+                        x, quant_range=self.quant_range, eps=_EPS,
+                    )
+                act_fp4, act_sf = fp4_quantize(
+                    x, global_scale=act_gs, swizzled=True,
+                    scale_rule=self.scale_rule,
+                )
             return act_fp4, act_sf, act_amax
 
         # fouroversix path

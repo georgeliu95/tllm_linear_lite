@@ -259,7 +259,13 @@ def test_actual_route_fused():
 # ---------------------------------------------------------------------------
 
 def test_unsupported_mxfp4_fallback():
-    """AC-6: MXFP4 config (sfVecSize=32, sfUseUE8M0=True) falls back to split."""
+    """AC-6: MXFP4 config (sfVecSize=32, sfUseUE8M0=True) falls back to split.
+
+    Note: sfVecSize=32 and sfUseUE8M0=True are coupled in the underlying
+    fp4_quantize op (sfVecSize=32 requires sfUseUE8M0=True, and vice versa),
+    so they cannot be tested as independent single-condition toggles.
+    This test verifies the combined MXFP4 config falls back correctly.
+    """
     x = torch.randn(256, 6144, dtype=torch.bfloat16, device="cuda")
     packed, sf, info = torch.ops.tllm_linear_lite.fp4_quantize_fused(
         x, 32, True, True, 0, 2688.0, 1e-12, 0)
@@ -272,15 +278,24 @@ def test_unsupported_mxfp4_fallback():
 
 
 def test_unsupported_adaptive_rule_fallback():
-    """AC-6: Each adaptive scaleRule independently falls back to split, not error."""
+    """AC-6: Each adaptive scaleRule independently falls back with correct output.
+
+    This IS independently testable: sfVecSize=16, sfUseUE8M0=False (both
+    fused-eligible), but scaleRule != 0 triggers fallback alone.
+    Compares fallback output against explicit split reference.
+    """
     x = torch.randn(256, 6144, dtype=torch.bfloat16, device="cuda")
     for rule in [1, 2, 3]:  # MSE, MAE, ABS_MAX
+        qr = 1536.0  # adaptive quant range
         packed, sf, info = torch.ops.tllm_linear_lite.fp4_quantize_fused(
-            x, 16, False, True, rule, 1536.0, 1e-12, 0)
+            x, 16, False, True, rule, qr, 1e-12, 0)
         assert info[2].item() < 0.5, f"Should fall back for scaleRule={rule}"
-        assert packed.numel() > 0, f"Fallback must produce valid output for rule={rule}"
-        # amax must be valid (positive, eps-clamped).
-        assert info[0].item() > 0, f"amax must be > 0 for rule={rule}"
+        # Compare against split reference using the C++ amax (from fallback info).
+        gs_tensor = info[1:2]  # global_scale from fallback
+        packed_ref, sf_ref = torch.ops.tllm_linear_lite.fp4_quantize(
+            x, gs_tensor, 16, False, True, 1, rule)
+        assert torch.equal(packed, packed_ref), f"Fallback FP4 should match split for rule={rule}"
+        assert torch.equal(sf, sf_ref), f"Fallback SF should match split for rule={rule}"
 
 
 # ---------------------------------------------------------------------------
@@ -322,9 +337,10 @@ def test_sf_validity_on_zero_input():
 
 
 def test_sf_extreme_value_no_overflow():
-    """AC-2 negative: Single extreme element produces valid SF without overflow."""
-    x = torch.randn(128, 6144, dtype=torch.bfloat16, device="cuda")
-    x[0, 0] = 10000.0  # extreme value
+    """AC-2 negative: Single extreme element in minimum valid tensor produces valid SF."""
+    # Minimum valid quantizable shape: 1 row, 256 columns (kernel requires n%256==0).
+    x = torch.zeros(1, 256, dtype=torch.bfloat16, device="cuda")
+    x[0, 0] = 10000.0  # single extreme element, rest zero
     # Fused path
     p_fused, sf_fused, info = torch.ops.tllm_linear_lite.fp4_quantize_fused(
         x, 16, False, True, 0, 2688.0, 1e-12, 0)
