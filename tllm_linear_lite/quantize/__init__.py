@@ -65,6 +65,21 @@ _TLLM_QUANT_RANGE = 6.0 * 448.0  # 2688
 # FourOverSix adaptive: max_e2m1=6, max_e4m3=256 → encode_scale = 1536/amax
 _FOUROVERSIX_QUANT_RANGE = 6.0 * 256.0  # 1536
 
+# Fused path element threshold: below this, barrier overhead > L2 reuse benefit.
+_FUSED_ELEM_THRESHOLD = 20 * 1024 * 1024
+
+
+def resolve_quantize_path(
+    x: torch.Tensor,
+    *,
+    global_scale: "torch.Tensor | float | None" = None,
+    scale_rule: str = "static_6",
+) -> str:
+    """Return the quantization dispatch path ('fused' or 'split') for the given inputs."""
+    if global_scale is None and scale_rule == "static_6" and x.numel() >= _FUSED_ELEM_THRESHOLD:
+        return "fused"
+    return "split"
+
 
 def fp4_quantize(
     x: torch.Tensor,
@@ -105,14 +120,7 @@ def fp4_quantize(
         is_adaptive = scale_rule_int != 0
         quant_range = _FOUROVERSIX_QUANT_RANGE if is_adaptive else _TLLM_QUANT_RANGE
 
-        # Fast path: use fused kernel when global_scale is not provided,
-        # scale_rule is static_6, and the tensor is large enough for the
-        # grid barrier overhead to be outweighed by L2 reuse benefit.
-        # Below ~20M elements, the separate prologue+quantize path is
-        # faster due to lower barrier overhead.
-        _FUSED_ELEM_THRESHOLD = 20 * 1024 * 1024
-        if (global_scale is None and scale_rule == "static_6"
-                and x.numel() >= _FUSED_ELEM_THRESHOLD):
+        if resolve_quantize_path(x, global_scale=global_scale, scale_rule=scale_rule) == "fused":
             packed, sf, _amax_scale = torch.ops.tllm_linear_lite.fp4_quantize_fused(
                 x, 16, False, swizzled, 0, quant_range, 1e-12, 0,
             )
@@ -196,5 +204,6 @@ __all__ = [
     "FOUROVERSIX_AVAILABLE",
     "fp4_quantize",
     "fp4_quantize_with_amax",
+    "resolve_quantize_path",
     "calculate_nvfp4_global_scale",
 ]

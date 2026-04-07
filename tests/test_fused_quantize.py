@@ -18,7 +18,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 import tllm_linear_lite  # noqa: F401, E402
-from tllm_linear_lite.quantize import fp4_quantize, fp4_quantize_with_amax  # noqa: E402
+from tllm_linear_lite.quantize import fp4_quantize, fp4_quantize_with_amax, resolve_quantize_path  # noqa: E402
 from tllm_linear_lite.amax.cuda_amax import cuda_prologue  # noqa: E402
 
 
@@ -183,31 +183,83 @@ def test_scale_rule_guard():
 
 
 def test_fp4_quantize_internal_fused():
-    """AC-1: fp4_quantize(global_scale=None, static_6) uses fused path for large tensors.
-
-    Verify bit-exact match with the explicit fused path. Uses a shape above
-    the 20M element threshold where fused routing is enabled.
-    """
+    """AC-5/AC-6: Large tensors route to fused path (verified via resolve_quantize_path)."""
     x = torch.randn(4096, 6144, dtype=torch.bfloat16, device="cuda")
-    # Default fp4_quantize with global_scale=None should use fused path (>20M elements)
+    assert resolve_quantize_path(x) == "fused", "Large tensor should route to fused"
     packed_default, sf_default = fp4_quantize(x, scale_rule="static_6")
-    # Explicit fused path
     packed_fused, sf_fused, _, _ = fp4_quantize_with_amax(x, scale_rule="static_6")
     assert torch.equal(packed_default, packed_fused), "fp4_quantize should use fused path internally"
     assert torch.equal(sf_default, sf_fused), "SF mismatch between fp4_quantize and fused"
 
 
 def test_fp4_quantize_small_uses_split():
-    """AC-5: Small tensors below threshold use split path (no regression)."""
+    """AC-5: Small tensors below threshold route to split path (verified via resolve_quantize_path)."""
     x = torch.randn(1024, 6144, dtype=torch.bfloat16, device="cuda")
-    # Should use split path (6.3M < 20M threshold)
+    assert resolve_quantize_path(x) == "split", "Small tensor should route to split"
     packed, sf = fp4_quantize(x, scale_rule="static_6")
-    # Verify correctness against cuda_prologue reference
     amax_ref, gs_ref = cuda_prologue(x, quant_range=2688.0)
     packed_ref, sf_ref = fp4_quantize(x, global_scale=gs_ref.unsqueeze(0))
     assert torch.equal(packed, packed_ref)
     assert torch.equal(sf, sf_ref)
 
 
+@pytest.mark.parametrize("shape", SHAPES, ids=[f"{m}x{n}" for m, n in SHAPES])
+def test_dispatch_path_correctness(shape):
+    """AC-5/AC-6: Verify dispatch routing is consistent with threshold for all shapes."""
+    m, n = shape
+    x = torch.randn(m, n, dtype=torch.bfloat16, device="cuda")
+    path = resolve_quantize_path(x)
+    expected = "fused" if m * n >= 20 * 1024 * 1024 else "split"
+    assert path == expected, f"Shape ({m},{n}): expected {expected}, got {path}"
+
+
+def benchmark_fused_vs_split(warmup=20, repeat=100):
+    """Benchmark fused vs split raw-op for all plan shapes. Not a pytest test."""
+    print("=" * 80)
+    print("Fused vs Split Benchmark (raw C++ op, bf16)")
+    print("=" * 80)
+    header = f"{'Shape':>15} {'Split(us)':>12} {'Fused(us)':>12} {'Speedup':>9} {'Route':>8}"
+    print(header)
+    print("-" * 80)
+
+    for m, n in SHAPES:
+        x = torch.randn(m, n, dtype=torch.bfloat16, device="cuda")
+        path = resolve_quantize_path(x)
+
+        for _ in range(warmup):
+            torch.ops.tllm_linear_lite.calculate_global_amax(x, 2688.0, 1e-12)
+            torch.ops.tllm_linear_lite.fp4_quantize_fused(x, 16, False, True, 0, 2688.0, 1e-12, 0)
+        torch.cuda.synchronize()
+
+        se = [torch.cuda.Event(enable_timing=True) for _ in range(repeat)]
+        ee = [torch.cuda.Event(enable_timing=True) for _ in range(repeat)]
+        gs_t = torch.tensor(500.0, dtype=torch.float32, device="cuda")
+        for i in range(repeat):
+            se[i].record()
+            buf = torch.ops.tllm_linear_lite.calculate_global_amax(x, 2688.0, 1e-12)
+            torch.ops.tllm_linear_lite.fp4_quantize(x, buf[1:2], 16, False, True, 1, 0)
+            ee[i].record()
+        torch.cuda.synchronize()
+        split_us = sum(s.elapsed_time(e) for s, e in zip(se, ee)) / repeat * 1000
+
+        sf = [torch.cuda.Event(enable_timing=True) for _ in range(repeat)]
+        ef = [torch.cuda.Event(enable_timing=True) for _ in range(repeat)]
+        for i in range(repeat):
+            sf[i].record()
+            torch.ops.tllm_linear_lite.fp4_quantize_fused(x, 16, False, True, 0, 2688.0, 1e-12, 0)
+            ef[i].record()
+        torch.cuda.synchronize()
+        fused_us = sum(s.elapsed_time(e) for s, e in zip(sf, ef)) / repeat * 1000
+
+        speedup = split_us / fused_us
+        print(f"({m:>5},{n})  {split_us:>10.1f}  {fused_us:>10.1f}  {speedup:>8.2f}x  {path:>8}")
+
+    print("=" * 80)
+
+
 if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
+    import sys
+    if "--benchmark" in sys.argv:
+        benchmark_fused_vs_split()
+    else:
+        pytest.main([__file__, "-v"])
