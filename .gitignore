@@ -3,3 +3,5 @@ __pycache__/
 *.nsys-rep
 *.ncu-rep
 *.txt
+.venv/
+.humanize/
