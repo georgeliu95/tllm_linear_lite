@@ -13,9 +13,13 @@ Covers:
 import torch
 import pytest
 
-import tllm_linear_lite  # noqa: F401
-from tllm_linear_lite.quantize import fp4_quantize, fp4_quantize_with_amax
-from tllm_linear_lite.amax.cuda_amax import cuda_prologue
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA not available"
+)
+
+import tllm_linear_lite  # noqa: F401, E402
+from tllm_linear_lite.quantize import fp4_quantize, fp4_quantize_with_amax  # noqa: E402
+from tllm_linear_lite.amax.cuda_amax import cuda_prologue  # noqa: E402
 
 
 SHAPES = [(1, 6144), (128, 6144), (1024, 6144), (4096, 6144), (14400, 6144)]
@@ -99,58 +103,68 @@ def test_fallback_via_test_param():
 
 
 def test_multistream_fused():
-    """AC-7: Concurrent fused calls on different streams produce correct results."""
-    x = torch.randn(1024, 6144, dtype=torch.bfloat16, device="cuda")
+    """AC-7: Concurrent fused calls on different streams with distinct inputs."""
+    # Distinct inputs per stream to detect cross-stream workspace aliasing.
+    x1 = torch.randn(1024, 6144, dtype=torch.bfloat16, device="cuda")
+    x2 = torch.randn(1024, 6144, dtype=torch.bfloat16, device="cuda")
     s1 = torch.cuda.Stream()
     s2 = torch.cuda.Stream()
 
     with torch.cuda.stream(s1):
         for _ in range(50):
-            p1, sf1, a1, g1 = fp4_quantize_with_amax(x)
+            p1, sf1, a1, g1 = fp4_quantize_with_amax(x1)
 
     with torch.cuda.stream(s2):
         for _ in range(50):
-            p2, sf2, a2, g2 = fp4_quantize_with_amax(x)
+            p2, sf2, a2, g2 = fp4_quantize_with_amax(x2)
 
     s1.synchronize()
     s2.synchronize()
 
-    # Reference on default stream
-    amax_ref, gs_ref = cuda_prologue(x, quant_range=2688.0)
-    packed_ref, sf_ref = fp4_quantize(x, global_scale=gs_ref.unsqueeze(0))
+    # Each stream's result must match its own reference.
+    amax_ref1, gs_ref1 = cuda_prologue(x1, quant_range=2688.0)
+    packed_ref1, sf_ref1 = fp4_quantize(x1, global_scale=gs_ref1.unsqueeze(0))
+    amax_ref2, gs_ref2 = cuda_prologue(x2, quant_range=2688.0)
+    packed_ref2, sf_ref2 = fp4_quantize(x2, global_scale=gs_ref2.unsqueeze(0))
 
-    assert torch.equal(p1, packed_ref), "Stream 1 FP4 mismatch"
-    assert torch.equal(sf1, sf_ref), "Stream 1 SF mismatch"
-    assert torch.equal(p2, packed_ref), "Stream 2 FP4 mismatch"
-    assert torch.equal(sf2, sf_ref), "Stream 2 SF mismatch"
+    assert torch.equal(p1, packed_ref1), "Stream 1 FP4 mismatch"
+    assert torch.equal(sf1, sf_ref1), "Stream 1 SF mismatch"
+    assert torch.equal(p2, packed_ref2), "Stream 2 FP4 mismatch"
+    assert torch.equal(sf2, sf_ref2), "Stream 2 SF mismatch"
+    # Verify the two inputs actually produce different outputs (sanity check).
+    assert not torch.equal(p1, p2), "Distinct inputs should produce distinct outputs"
 
 
 def test_multistream_fallback():
-    """AC-7: Concurrent fallback calls on different streams produce correct results."""
-    x = torch.randn(1024, 6144, dtype=torch.bfloat16, device="cuda")
+    """AC-7: Concurrent fallback calls on different streams with distinct inputs."""
+    x1 = torch.randn(1024, 6144, dtype=torch.bfloat16, device="cuda")
+    x2 = torch.randn(1024, 6144, dtype=torch.bfloat16, device="cuda")
     s1 = torch.cuda.Stream()
     s2 = torch.cuda.Stream()
 
     with torch.cuda.stream(s1):
         for _ in range(50):
             p1, sf1, _ = torch.ops.tllm_linear_lite.fp4_quantize_fused(
-                x, 16, False, True, 0, 2688.0, 1e-12, 1)
+                x1, 16, False, True, 0, 2688.0, 1e-12, 1)
 
     with torch.cuda.stream(s2):
         for _ in range(50):
             p2, sf2, _ = torch.ops.tllm_linear_lite.fp4_quantize_fused(
-                x, 16, False, True, 0, 2688.0, 1e-12, 1)
+                x2, 16, False, True, 0, 2688.0, 1e-12, 1)
 
     s1.synchronize()
     s2.synchronize()
 
-    amax_ref, gs_ref = cuda_prologue(x, quant_range=2688.0)
-    packed_ref, sf_ref = fp4_quantize(x, global_scale=gs_ref.unsqueeze(0))
+    amax_ref1, gs_ref1 = cuda_prologue(x1, quant_range=2688.0)
+    packed_ref1, sf_ref1 = fp4_quantize(x1, global_scale=gs_ref1.unsqueeze(0))
+    amax_ref2, gs_ref2 = cuda_prologue(x2, quant_range=2688.0)
+    packed_ref2, sf_ref2 = fp4_quantize(x2, global_scale=gs_ref2.unsqueeze(0))
 
-    assert torch.equal(p1, packed_ref), "Fallback stream 1 FP4 mismatch"
-    assert torch.equal(sf1, sf_ref), "Fallback stream 1 SF mismatch"
-    assert torch.equal(p2, packed_ref), "Fallback stream 2 FP4 mismatch"
-    assert torch.equal(sf2, sf_ref), "Fallback stream 2 SF mismatch"
+    assert torch.equal(p1, packed_ref1), "Fallback stream 1 FP4 mismatch"
+    assert torch.equal(sf1, sf_ref1), "Fallback stream 1 SF mismatch"
+    assert torch.equal(p2, packed_ref2), "Fallback stream 2 FP4 mismatch"
+    assert torch.equal(sf2, sf_ref2), "Fallback stream 2 SF mismatch"
+    assert not torch.equal(p1, p2), "Distinct inputs should produce distinct outputs"
 
 
 def test_backward_compat_fp4_quantize():
@@ -166,6 +180,20 @@ def test_scale_rule_guard():
     x = torch.randn(128, 6144, dtype=torch.bfloat16, device="cuda")
     with pytest.raises(ValueError, match="only supports scale_rule='static_6'"):
         fp4_quantize_with_amax(x, scale_rule="mse")
+
+
+def test_fp4_quantize_internal_fused():
+    """AC-1: fp4_quantize(global_scale=None, static_6) uses fused path internally.
+
+    Verify bit-exact match with the explicit fused path.
+    """
+    x = torch.randn(256, 6144, dtype=torch.bfloat16, device="cuda")
+    # Default fp4_quantize with global_scale=None should use fused path
+    packed_default, sf_default = fp4_quantize(x, scale_rule="static_6")
+    # Explicit fused path
+    packed_fused, sf_fused, _, _ = fp4_quantize_with_amax(x, scale_rule="static_6")
+    assert torch.equal(packed_default, packed_fused), "fp4_quantize should use fused path internally"
+    assert torch.equal(sf_default, sf_fused), "SF mismatch between fp4_quantize and fused"
 
 
 if __name__ == "__main__":

@@ -105,6 +105,15 @@ def fp4_quantize(
         is_adaptive = scale_rule_int != 0
         quant_range = _FOUROVERSIX_QUANT_RANGE if is_adaptive else _TLLM_QUANT_RANGE
 
+        # Fast path: use fused kernel when global_scale is not provided and
+        # scale_rule is static_6. Avoids the host-sync from .item() and
+        # eliminates a separate prologue kernel launch on SM100+.
+        if global_scale is None and scale_rule == "static_6":
+            packed, sf, _amax_scale = torch.ops.tllm_linear_lite.fp4_quantize_fused(
+                x, 16, False, swizzled, 0, quant_range, 1e-12, 0,
+            )
+            return (packed, sf)
+
         if global_scale is None:
             global_scale = (quant_range / x.abs().amax().float()).item()
         if isinstance(global_scale, float):
