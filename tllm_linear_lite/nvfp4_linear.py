@@ -373,7 +373,12 @@ class NVFP4DynamicLinear(nn.Module):
             # Check SM version on the tensor's device (not current_device).
             props = torch.cuda.get_device_properties(x.device)
             is_sm100_plus = props.major >= 10
-            if self.scale_rule == "static_6" and is_sm100_plus:
+            # Fused kernel wins when data is large enough for L2 reuse to
+            # outweigh the grid barrier overhead. Below ~4M elements the
+            # barrier cost dominates and the separate path is faster.
+            _FUSED_ELEM_THRESHOLD = 4 * 1024 * 1024
+            if (self.scale_rule == "static_6" and is_sm100_plus
+                    and x.numel() >= _FUSED_ELEM_THRESHOLD):
                 # Fused path (SM100+ only): single kernel computes amax + quantize.
                 # Falls back internally if occupancy is insufficient.
                 act_fp4, act_sf, act_amax, _gs = fp4_quantize_with_amax(
