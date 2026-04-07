@@ -66,7 +66,9 @@ _TLLM_QUANT_RANGE = 6.0 * 448.0  # 2688
 _FOUROVERSIX_QUANT_RANGE = 6.0 * 256.0  # 1536
 
 # Fused path element threshold: below this, barrier overhead > L2 reuse benefit.
-_FUSED_ELEM_THRESHOLD = 20 * 1024 * 1024
+# Measured breakeven on B200: ~30M elements (between 4096x6144=25M at 0.97x
+# and 6144x6144=38M at 1.17x).
+_FUSED_ELEM_THRESHOLD = 30 * 1024 * 1024
 
 
 def resolve_quantize_path(

@@ -186,7 +186,7 @@ def test_scale_rule_guard():
 
 def test_fp4_quantize_internal_fused():
     """AC-5/AC-6: Large tensors route to fused path (verified via resolve_quantize_path)."""
-    x = torch.randn(4096, 6144, dtype=torch.bfloat16, device="cuda")
+    x = torch.randn(14400, 6144, dtype=torch.bfloat16, device="cuda")
     assert resolve_quantize_path(x) == "fused", "Large tensor should route to fused"
     packed_default, sf_default = fp4_quantize(x, scale_rule="static_6")
     packed_fused, sf_fused, _, _ = fp4_quantize_with_amax(x, scale_rule="static_6")
@@ -218,7 +218,7 @@ def test_dispatch_path_correctness(shape):
     path = resolve_quantize_path(x)
     props = torch.cuda.get_device_properties(x.device)
     is_sm100 = props.major >= 10
-    expected = "fused" if (m * n >= 20 * 1024 * 1024 and is_sm100) else "split"
+    expected = "fused" if (m * n >= 30 * 1024 * 1024 and is_sm100) else "split"
     assert path == expected, f"Shape ({m},{n}): expected {expected}, got {path}"
 
 
@@ -258,31 +258,29 @@ def test_actual_route_fused():
 # Unsupported-config fallback tests (AC-6, task2/task12)
 # ---------------------------------------------------------------------------
 
-def test_unsupported_sfvecsize_fallback():
-    """AC-6: sfVecSize != 16 falls back to split, not error."""
+def test_unsupported_mxfp4_fallback():
+    """AC-6: MXFP4 config (sfVecSize=32, sfUseUE8M0=True) falls back to split."""
     x = torch.randn(256, 6144, dtype=torch.bfloat16, device="cuda")
     packed, sf, info = torch.ops.tllm_linear_lite.fp4_quantize_fused(
         x, 32, True, True, 0, 2688.0, 1e-12, 0)
-    assert info[2].item() < 0.5, "Should fall back (route=0) for sfVecSize=32"
-    assert packed.numel() > 0
-
-
-def test_unsupported_ue8m0_fallback():
-    """AC-6: sfUseUE8M0=True falls back to split, not error."""
-    x = torch.randn(256, 6144, dtype=torch.bfloat16, device="cuda")
-    packed, sf, info = torch.ops.tllm_linear_lite.fp4_quantize_fused(
-        x, 32, True, True, 0, 2688.0, 1e-12, 0)
-    assert info[2].item() < 0.5, "Should fall back for UE8M0"
+    assert info[2].item() < 0.5, "Should fall back (route=0) for MXFP4 config"
+    # Verify output matches the direct split reference.
+    packed_ref, sf_ref = torch.ops.tllm_linear_lite.fp4_quantize(
+        x, None, 32, True, True, 1, 0)
+    assert torch.equal(packed, packed_ref), "Fallback output should match direct split"
+    assert torch.equal(sf, sf_ref), "Fallback SF should match direct split"
 
 
 def test_unsupported_adaptive_rule_fallback():
-    """AC-6: adaptive scaleRule falls back to split, not error."""
+    """AC-6: Each adaptive scaleRule independently falls back to split, not error."""
     x = torch.randn(256, 6144, dtype=torch.bfloat16, device="cuda")
     for rule in [1, 2, 3]:  # MSE, MAE, ABS_MAX
         packed, sf, info = torch.ops.tllm_linear_lite.fp4_quantize_fused(
             x, 16, False, True, rule, 1536.0, 1e-12, 0)
         assert info[2].item() < 0.5, f"Should fall back for scaleRule={rule}"
-        assert packed.numel() > 0
+        assert packed.numel() > 0, f"Fallback must produce valid output for rule={rule}"
+        # amax must be valid (positive, eps-clamped).
+        assert info[0].item() > 0, f"amax must be > 0 for rule={rule}"
 
 
 # ---------------------------------------------------------------------------
@@ -321,6 +319,24 @@ def test_sf_validity_on_zero_input():
     assert not torch.any(torch.isnan(sf.float())), "SF must not contain NaN"
     # amax should be eps-clamped
     assert info[0].item() > 0, "amax must be > 0 for zero input (eps clamped)"
+
+
+def test_sf_extreme_value_no_overflow():
+    """AC-2 negative: Single extreme element produces valid SF without overflow."""
+    x = torch.randn(128, 6144, dtype=torch.bfloat16, device="cuda")
+    x[0, 0] = 10000.0  # extreme value
+    # Fused path
+    p_fused, sf_fused, info = torch.ops.tllm_linear_lite.fp4_quantize_fused(
+        x, 16, False, True, 0, 2688.0, 1e-12, 0)
+    # Split reference
+    amax_ref, gs_ref = cuda_prologue(x, quant_range=2688.0)
+    p_ref, sf_ref = fp4_quantize(x, global_scale=gs_ref.unsqueeze(0))
+    # SF must match split reference (bit-exact).
+    assert torch.equal(sf_fused, sf_ref), "SF must match split for extreme input"
+    # SF must not contain NaN or invalid values.
+    assert not torch.any(torch.isnan(sf_fused.float())), "SF must not contain NaN"
+    # FP4 packed output must match.
+    assert torch.equal(p_fused, p_ref), "FP4 output must match for extreme input"
 
 
 def test_negative_only_abs_correctness():
@@ -442,52 +458,41 @@ def benchmark_fused_vs_split(warmup=20, repeat=100):
 
 
 def benchmark_linear_activation(warmup=10, repeat=50):
-    """Benchmark NVFP4DynamicLinear activation quantization: default vs forced-split.
+    """Benchmark NVFP4DynamicLinear activation quantization vs explicit fused.
 
-    Both columns execute the real _quantize_activation() code path.
-    The forced-split baseline temporarily raises the fused element threshold
-    so _quantize_activation takes the separate cuda_prologue/triton_amax branch.
+    _quantize_activation always uses the split path (triton_amax/cuda_prologue
+    + fp4_quantize), which is faster than fused for this use case because
+    triton_amax is more efficient than the fused kernel's Phase 1 amax.
+    This benchmark confirms that decision by comparing against the explicit
+    fused path (fp4_quantize_with_amax).
     """
     from tllm_linear_lite.nvfp4_linear import NVFP4DynamicLinear
-    import tllm_linear_lite.quantize as quant_mod
 
     print()
     print("=" * 80)
-    print("NVFP4DynamicLinear Activation Quantization Benchmark (bf16)")
+    print("NVFP4DynamicLinear Activation Quant: split (default) vs fused (explicit)")
     print("=" * 80)
 
     k = 6144
     linear = NVFP4DynamicLinear(k, k, bias=False, scale_rule="static_6").cuda()
 
-    print(f"{'Shape':>15} {'Default(us)':>12} {'ForceSplit(us)':>14} {'Speedup':>9} {'Route':>8}")
+    print(f"{'Shape':>15} {'Split(us)':>12} {'Fused(us)':>12} {'Split wins':>12}")
     print("-" * 80)
 
     for m in [1, 128, 1024, 4096, 14400]:
         x = torch.randn(m, k, dtype=torch.bfloat16, device="cuda")
-        # Use Python-level routing (matches what _quantize_activation uses)
-        actual_route = resolve_quantize_path(x)
 
-        def default_fn():
+        def split_fn():
             linear._quantize_activation(x)
 
-        # Force split: temporarily set threshold impossibly high in nvfp4_linear
-        # so _quantize_activation always takes the else (split) branch.
-        # This exercises the real cuda_prologue/triton_amax + fp4_quantize path.
-        import tllm_linear_lite.nvfp4_linear as linear_mod
-        def split_fn():
-            saved = linear_mod._FUSED_ELEM_THRESHOLD
-            linear_mod._FUSED_ELEM_THRESHOLD = 10**18
-            try:
-                linear._quantize_activation(x)
-            finally:
-                linear_mod._FUSED_ELEM_THRESHOLD = saved
+        def fused_fn():
+            fp4_quantize_with_amax(x)
 
-        default_us = _time_fn(default_fn, warmup, repeat)
         split_us = _time_fn(split_fn, warmup, repeat)
-        speedup = split_us / default_us
+        fused_us = _time_fn(fused_fn, warmup, repeat)
+        wins = "yes" if split_us <= fused_us else "no"
 
-        print(f"({m:>5},{k})  {default_us:>10.1f}  {split_us:>12.1f}  "
-              f"{speedup:>8.2f}x  {actual_route:>8}")
+        print(f"({m:>5},{k})  {split_us:>10.1f}  {fused_us:>10.1f}  {wins:>12}")
 
     print("=" * 80)
 
