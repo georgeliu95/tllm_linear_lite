@@ -75,10 +75,27 @@ def resolve_quantize_path(
     global_scale: "torch.Tensor | float | None" = None,
     scale_rule: str = "static_6",
 ) -> str:
-    """Return the quantization dispatch path ('fused' or 'split') for the given inputs."""
-    if global_scale is None and scale_rule == "static_6" and x.numel() >= _FUSED_ELEM_THRESHOLD:
-        return "fused"
-    return "split"
+    """Return the quantization dispatch path ('fused' or 'split') for the given inputs.
+
+    Mirrors the full eligibility logic used by the C++ launcher:
+    - global_scale must be None (auto-compute)
+    - scale_rule must be 'static_6' (adaptive not fused)
+    - Tensor must have >= _FUSED_ELEM_THRESHOLD elements (barrier overhead)
+    - GPU must be SM100+ (fused kernel uses SM100-only PTX instructions)
+
+    The C++ launcher also checks occupancy at runtime, which cannot be queried
+    from Python. In the rare case where occupancy is insufficient, the C++ op
+    falls back internally and still produces correct results.
+    """
+    if global_scale is not None or scale_rule != "static_6":
+        return "split"
+    if x.numel() < _FUSED_ELEM_THRESHOLD:
+        return "split"
+    if x.is_cuda:
+        props = torch.cuda.get_device_properties(x.device)
+        if props.major < 10:
+            return "split"
+    return "fused"
 
 
 def fp4_quantize(

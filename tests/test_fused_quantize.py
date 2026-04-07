@@ -205,54 +205,140 @@ def test_fp4_quantize_small_uses_split():
 
 @pytest.mark.parametrize("shape", SHAPES, ids=[f"{m}x{n}" for m, n in SHAPES])
 def test_dispatch_path_correctness(shape):
-    """AC-5/AC-6: Verify dispatch routing is consistent with threshold for all shapes."""
+    """AC-5/AC-6: Verify dispatch routing is consistent with threshold + SM version."""
     m, n = shape
     x = torch.randn(m, n, dtype=torch.bfloat16, device="cuda")
     path = resolve_quantize_path(x)
-    expected = "fused" if m * n >= 20 * 1024 * 1024 else "split"
+    props = torch.cuda.get_device_properties(x.device)
+    is_sm100 = props.major >= 10
+    expected = "fused" if (m * n >= 20 * 1024 * 1024 and is_sm100) else "split"
     assert path == expected, f"Shape ({m},{n}): expected {expected}, got {path}"
 
 
+def test_resolve_path_explicit_global_scale():
+    """AC-6: Providing explicit global_scale always routes to split."""
+    x = torch.randn(14400, 6144, dtype=torch.bfloat16, device="cuda")
+    assert resolve_quantize_path(x, global_scale=500.0) == "split"
+
+
+def test_resolve_path_adaptive_rule():
+    """AC-6: Adaptive scale rules always route to split."""
+    x = torch.randn(14400, 6144, dtype=torch.bfloat16, device="cuda")
+    assert resolve_quantize_path(x, scale_rule="mse") == "split"
+
+
+def test_fused_op_fallback_still_correct():
+    """AC-6: C++ op with testMaxActiveBlocks=1 falls back, results match reference."""
+    x = torch.randn(14400, 6144, dtype=torch.bfloat16, device="cuda")
+    # Force fallback at C++ level
+    p_fb, sf_fb, amax_fb = torch.ops.tllm_linear_lite.fp4_quantize_fused(
+        x, 16, False, True, 0, 2688.0, 1e-12, 1)
+    # Normal fused
+    p_fused, sf_fused, amax_fused = torch.ops.tllm_linear_lite.fp4_quantize_fused(
+        x, 16, False, True, 0, 2688.0, 1e-12, 0)
+    assert torch.equal(p_fb, p_fused), "Fallback should produce same output as fused"
+    assert torch.equal(sf_fb, sf_fused), "Fallback SF should match fused SF"
+
+
+def _time_fn(fn, warmup=20, repeat=100):
+    """Time a callable using CUDA events. Returns median time in microseconds."""
+    for _ in range(warmup):
+        fn()
+    torch.cuda.synchronize()
+    starts = [torch.cuda.Event(enable_timing=True) for _ in range(repeat)]
+    ends = [torch.cuda.Event(enable_timing=True) for _ in range(repeat)]
+    for i in range(repeat):
+        starts[i].record()
+        fn()
+        ends[i].record()
+    torch.cuda.synchronize()
+    times = sorted(s.elapsed_time(e) * 1000 for s, e in zip(starts, ends))
+    return times[repeat // 2]  # median in us
+
+
+def _get_peak_bw():
+    """Return peak device memory bandwidth in TB/s."""
+    props = torch.cuda.get_device_properties(0)
+    # memory_clock_rate in kHz, bus_width in bits
+    return 2.0 * props.memory_clock_rate * (props.memory_bus_width / 8) / 1e9
+
+
 def benchmark_fused_vs_split(warmup=20, repeat=100):
-    """Benchmark fused vs split raw-op for all plan shapes. Not a pytest test."""
-    print("=" * 80)
-    print("Fused vs Split Benchmark (raw C++ op, bf16)")
-    print("=" * 80)
-    header = f"{'Shape':>15} {'Split(us)':>12} {'Fused(us)':>12} {'Speedup':>9} {'Route':>8}"
+    """Benchmark fused vs split raw-op for all plan shapes with BW/MBU."""
+    peak_bw = _get_peak_bw()
+    print("=" * 100)
+    print(f"Fused vs Split Benchmark (raw C++ op, bf16, peak BW={peak_bw:.2f} TB/s)")
+    print("=" * 100)
+    header = (f"{'Shape':>15} {'Split(us)':>10} {'Fused(us)':>10} "
+              f"{'Speedup':>8} {'Split BW':>10} {'Fused BW':>10} "
+              f"{'Split MBU':>10} {'Fused MBU':>10} {'Route':>8}")
     print(header)
-    print("-" * 80)
+    print("-" * 100)
 
     for m, n in SHAPES:
         x = torch.randn(m, n, dtype=torch.bfloat16, device="cuda")
         path = resolve_quantize_path(x)
+        data_bytes = m * n * 2  # bf16 = 2 bytes
 
-        for _ in range(warmup):
-            torch.ops.tllm_linear_lite.calculate_global_amax(x, 2688.0, 1e-12)
-            torch.ops.tllm_linear_lite.fp4_quantize_fused(x, 16, False, True, 0, 2688.0, 1e-12, 0)
-        torch.cuda.synchronize()
-
-        se = [torch.cuda.Event(enable_timing=True) for _ in range(repeat)]
-        ee = [torch.cuda.Event(enable_timing=True) for _ in range(repeat)]
-        gs_t = torch.tensor(500.0, dtype=torch.float32, device="cuda")
-        for i in range(repeat):
-            se[i].record()
+        def split_fn():
             buf = torch.ops.tllm_linear_lite.calculate_global_amax(x, 2688.0, 1e-12)
             torch.ops.tllm_linear_lite.fp4_quantize(x, buf[1:2], 16, False, True, 1, 0)
-            ee[i].record()
-        torch.cuda.synchronize()
-        split_us = sum(s.elapsed_time(e) for s, e in zip(se, ee)) / repeat * 1000
 
-        sf = [torch.cuda.Event(enable_timing=True) for _ in range(repeat)]
-        ef = [torch.cuda.Event(enable_timing=True) for _ in range(repeat)]
-        for i in range(repeat):
-            sf[i].record()
+        def fused_fn():
             torch.ops.tllm_linear_lite.fp4_quantize_fused(x, 16, False, True, 0, 2688.0, 1e-12, 0)
-            ef[i].record()
-        torch.cuda.synchronize()
-        fused_us = sum(s.elapsed_time(e) for s, e in zip(sf, ef)) / repeat * 1000
 
+        split_us = _time_fn(split_fn, warmup, repeat)
+        fused_us = _time_fn(fused_fn, warmup, repeat)
         speedup = split_us / fused_us
-        print(f"({m:>5},{n})  {split_us:>10.1f}  {fused_us:>10.1f}  {speedup:>8.2f}x  {path:>8}")
+
+        split_bw = data_bytes / split_us / 1e6  # TB/s
+        fused_bw = data_bytes / fused_us / 1e6
+        split_mbu = split_bw / peak_bw * 100 if peak_bw > 0 else 0
+        fused_mbu = fused_bw / peak_bw * 100 if peak_bw > 0 else 0
+
+        print(f"({m:>5},{n})  {split_us:>8.1f}  {fused_us:>8.1f}  "
+              f"{speedup:>7.2f}x  {split_bw:>8.2f}  {fused_bw:>8.2f}  "
+              f"{split_mbu:>8.1f}%  {fused_mbu:>8.1f}%  {path:>8}")
+
+    print("=" * 100)
+
+
+def benchmark_linear_activation(warmup=10, repeat=50):
+    """Benchmark NVFP4DynamicLinear activation quantization: fused vs split."""
+    from tllm_linear_lite.nvfp4_linear import NVFP4DynamicLinear
+
+    print()
+    print("=" * 80)
+    print("NVFP4DynamicLinear Activation Quantization Benchmark (bf16)")
+    print("=" * 80)
+
+    k = 6144
+    linear = NVFP4DynamicLinear(k, k, bias=False, scale_rule="static_6").cuda()
+
+    print(f"{'Shape':>15} {'Default(us)':>12} {'ForceSplit(us)':>14} {'Speedup':>9} {'Route':>8}")
+    print("-" * 80)
+
+    for m in [1, 128, 1024, 4096, 14400]:
+        x = torch.randn(m, k, dtype=torch.bfloat16, device="cuda")
+        path = resolve_quantize_path(x)
+
+        # Default path (fused or split based on threshold + SM)
+        def default_fn():
+            linear._quantize_activation(x)
+
+        # Force split: provide explicit global_scale so fused path is bypassed
+        def split_fn():
+            amax_val = x.abs().amax().float().clamp_min(1e-12)
+            gs = 2688.0 / amax_val
+            from tllm_linear_lite.quantize import fp4_quantize
+            fp4_quantize(x, global_scale=gs, swizzled=True, scale_rule="static_6")
+
+        default_us = _time_fn(default_fn, warmup, repeat)
+        split_us = _time_fn(split_fn, warmup, repeat)
+        speedup = split_us / default_us
+
+        print(f"({m:>5},{k})  {default_us:>10.1f}  {split_us:>12.1f}  "
+              f"{speedup:>8.2f}x  {path:>8}")
 
     print("=" * 80)
 
@@ -261,5 +347,6 @@ if __name__ == "__main__":
     import sys
     if "--benchmark" in sys.argv:
         benchmark_fused_vs_split()
+        benchmark_linear_activation()
     else:
         pytest.main([__file__, "-v"])
