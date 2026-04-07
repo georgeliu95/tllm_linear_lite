@@ -422,12 +422,13 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
 {
     CHECK_TH_CUDA(self);
     CHECK_CONTIGUOUS(self);
-    TORCH_CHECK(!sfUseUE8M0, "Fused quantize does not support UE8M0 scale factors");
-    TORCH_CHECK(sfVecSize == 16, "Fused quantize requires sfVecSize=16");
-    TORCH_CHECK(scaleRule == 0, "Fused quantize currently supports only static_6 (scaleRule=0)");
 
     // Ensure CUDA context is on the input tensor's device (multi-GPU safety).
     at::cuda::CUDAGuard device_guard(self.device());
+
+    // Eligibility check: if the fused kernel can't handle this config,
+    // fall back to the split path (separate amax + quantize) rather than erroring.
+    bool configEligible = (sfVecSize == 16) && (!sfUseUE8M0) && (scaleRule == 0);
 
     auto const& inputShape = self.sizes();
     auto const rank = inputShape.size();
@@ -513,6 +514,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
 
     bool fusedTaken = false;
 
+    if (configEligible)
+    {
+
 #define TRY_FUSED_LAUNCH(T)                                                                        \
     fusedTaken = tensorrt_llm::kernels::invokeFusedPrologueQuantization<T, 16>(                    \
         m, k, reinterpret_cast<T const*>(self.data_ptr()),                                         \
@@ -542,6 +546,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
     }
 
 #undef TRY_FUSED_LAUNCH
+
+    } // end if (configEligible)
 
     if (!fusedTaken)
     {

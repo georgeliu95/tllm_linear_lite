@@ -254,6 +254,116 @@ def test_actual_route_fused():
     assert route == "fused", f"Expected fused on SM100+ large tensor, got {route}"
 
 
+# ---------------------------------------------------------------------------
+# Unsupported-config fallback tests (AC-6, task2/task12)
+# ---------------------------------------------------------------------------
+
+def test_unsupported_sfvecsize_fallback():
+    """AC-6: sfVecSize != 16 falls back to split, not error."""
+    x = torch.randn(256, 6144, dtype=torch.bfloat16, device="cuda")
+    packed, sf, info = torch.ops.tllm_linear_lite.fp4_quantize_fused(
+        x, 32, True, True, 0, 2688.0, 1e-12, 0)
+    assert info[2].item() < 0.5, "Should fall back (route=0) for sfVecSize=32"
+    assert packed.numel() > 0
+
+
+def test_unsupported_ue8m0_fallback():
+    """AC-6: sfUseUE8M0=True falls back to split, not error."""
+    x = torch.randn(256, 6144, dtype=torch.bfloat16, device="cuda")
+    packed, sf, info = torch.ops.tllm_linear_lite.fp4_quantize_fused(
+        x, 32, True, True, 0, 2688.0, 1e-12, 0)
+    assert info[2].item() < 0.5, "Should fall back for UE8M0"
+
+
+def test_unsupported_adaptive_rule_fallback():
+    """AC-6: adaptive scaleRule falls back to split, not error."""
+    x = torch.randn(256, 6144, dtype=torch.bfloat16, device="cuda")
+    for rule in [1, 2, 3]:  # MSE, MAE, ABS_MAX
+        packed, sf, info = torch.ops.tllm_linear_lite.fp4_quantize_fused(
+            x, 16, False, True, rule, 1536.0, 1e-12, 0)
+        assert info[2].item() < 0.5, f"Should fall back for scaleRule={rule}"
+        assert packed.numel() > 0
+
+
+# ---------------------------------------------------------------------------
+# Negative tests from original plan (AC-1, AC-2, task6)
+# ---------------------------------------------------------------------------
+
+def test_corrupted_global_scale_produces_different_output():
+    """AC-1 negative: corrupted global_scale must produce different FP4 output."""
+    x = torch.randn(256, 6144, dtype=torch.bfloat16, device="cuda")
+    # Normal
+    packed_normal, sf_normal = fp4_quantize(x, scale_rule="static_6")
+    # Corrupted scale (10x off)
+    gs_bad = torch.tensor(50.0, dtype=torch.float32, device="cuda")
+    packed_bad, sf_bad = fp4_quantize(x, global_scale=gs_bad)
+    assert not torch.equal(packed_normal, packed_bad), "Different scale should produce different output"
+
+
+def test_wrong_quantrange_produces_different_output():
+    """AC-1 negative: wrong quantRange produces different output."""
+    x = torch.randn(256, 6144, dtype=torch.bfloat16, device="cuda")
+    # Fused with correct quantRange (2688)
+    p1, s1, _ = torch.ops.tllm_linear_lite.fp4_quantize_fused(
+        x, 16, False, True, 0, 2688.0, 1e-12, 0)
+    # Fused with wrong quantRange (1536, adaptive range)
+    p2, s2, _ = torch.ops.tllm_linear_lite.fp4_quantize_fused(
+        x, 16, False, True, 0, 1536.0, 1e-12, 0)
+    assert not torch.equal(p1, p2), "Different quantRange must produce different output"
+
+
+def test_sf_validity_on_zero_input():
+    """AC-2 negative: zero input produces eps-clamped SF, not zero/NaN."""
+    x = torch.zeros(128, 6144, dtype=torch.bfloat16, device="cuda")
+    packed, sf, info = torch.ops.tllm_linear_lite.fp4_quantize_fused(
+        x, 16, False, True, 0, 2688.0, 1e-12, 0)
+    # SF should not contain NaN
+    assert not torch.any(torch.isnan(sf.float())), "SF must not contain NaN"
+    # amax should be eps-clamped
+    assert info[0].item() > 0, "amax must be > 0 for zero input (eps clamped)"
+
+
+def test_negative_only_abs_correctness():
+    """AC-3 negative: negative-only input produces same amax as positive-only."""
+    x_pos = torch.rand(256, 6144, dtype=torch.bfloat16, device="cuda") + 0.1
+    x_neg = -x_pos
+    _, _, info_pos = torch.ops.tllm_linear_lite.fp4_quantize_fused(
+        x_pos, 16, False, True, 0, 2688.0, 1e-12, 0)
+    _, _, info_neg = torch.ops.tllm_linear_lite.fp4_quantize_fused(
+        x_neg, 16, False, True, 0, 2688.0, 1e-12, 0)
+    assert info_pos[0].item() == pytest.approx(info_neg[0].item(), rel=1e-6), \
+        "Positive and negative inputs of same magnitude should have same amax"
+
+
+# ---------------------------------------------------------------------------
+# Stress tests from original plan (AC-4, task6)
+# ---------------------------------------------------------------------------
+
+def test_stress_all_shapes():
+    """AC-4: 1000 calls across all 5 target shapes."""
+    for m, n in SHAPES:
+        x = torch.randn(m, n, dtype=torch.bfloat16, device="cuda")
+        for _ in range(200):  # 200 per shape x 5 shapes = 1000 total
+            torch.ops.tllm_linear_lite.fp4_quantize_fused(
+                x, 16, False, True, 0, 2688.0, 1e-12, 0)
+    torch.cuda.synchronize()
+
+
+def test_stress_alternating_shapes():
+    """AC-4: 100 calls with alternating shapes (workspace reallocation)."""
+    tensors = {(m, n): torch.randn(m, n, dtype=torch.bfloat16, device="cuda")
+               for m, n in SHAPES}
+    for i in range(100):
+        m, n = SHAPES[i % len(SHAPES)]
+        torch.ops.tllm_linear_lite.fp4_quantize_fused(
+            tensors[(m, n)], 16, False, True, 0, 2688.0, 1e-12, 0)
+    torch.cuda.synchronize()
+
+
+# ---------------------------------------------------------------------------
+# Original route tests
+# ---------------------------------------------------------------------------
+
 def test_actual_route_fallback():
     """AC-6: query_actual_route confirms forced fallback via testMaxActiveBlocks."""
     x = torch.randn(14400, 6144, dtype=torch.bfloat16, device="cuda")
