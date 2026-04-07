@@ -457,7 +457,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
     // Global scale output: [amax, global_scale]
     at::Tensor amaxScale = at::empty({2}, self.options().dtype(torch::kFloat32));
 
-    thread_local int const mMultiProcessorCount = tensorrt_llm::common::getMultiProcessorCount();
+    // Per-device SM count (not a single thread_local scalar).
+    int mMultiProcessorCount = 0;
+    cudaDeviceGetAttribute(&mMultiProcessorCount, cudaDevAttrMultiProcessorCount, self.get_device());
     auto stream = at::cuda::getCurrentCUDAStream(self.get_device()).stream();
 
     // Workspace: cached per (device, stream) to avoid repeated CUDA allocations.

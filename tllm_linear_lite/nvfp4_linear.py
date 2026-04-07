@@ -370,13 +370,15 @@ class NVFP4DynamicLinear(nn.Module):
             tensor on the same device.
         """
         if self.quant_backend == "tllm":
-            if self.scale_rule == "static_6":
-                # Fused path: single kernel computes amax + quantize.
+            if self.scale_rule == "static_6" and _is_blackwell_sm():
+                # Fused path (SM100+ only): single kernel computes amax + quantize.
+                # Falls back internally if occupancy is insufficient.
                 act_fp4, act_sf, act_amax, _gs = fp4_quantize_with_amax(
                     x, scale_rule=self.scale_rule, swizzled=True,
                 )
             else:
-                # Adaptive scale rules: use separate prologue + quantize.
+                # Separate prologue + quantize: used for adaptive scale rules
+                # or pre-SM100 GPUs (preserves triton_amax optimization).
                 if x.numel() >= _TRITON_AMAX_THRESHOLD:
                     act_amax = triton_amax(x).float().clamp_min(_EPS)
                     act_gs = self.quant_range / act_amax
