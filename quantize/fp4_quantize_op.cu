@@ -37,11 +37,20 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 
+#include <atomic>
 #include <cstdint>
 #include <optional>
 
 #include "tllm_compat.cuh"
 #include "quantization.h"
+
+// Process-wide guard: at most one fused spin-barrier kernel in-flight at a time.
+// Concurrent fused launches on different streams/threads would compete for SM
+// residency and can deadlock the grid-wide spin barrier. This atomic ensures
+// only one fused launch is active; concurrent callers fall back to split.
+// The callback registered via cudaLaunchHostFunc releases the slot after the
+// kernel completes.
+static std::atomic<int> g_fused_inflight{0};
 
 // ---------------------------------------------------------------------------
 // Convenience macros (replaces tensorrt_llm/thop/thUtils.h)
@@ -520,6 +529,21 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
 
     if (configEligible)
     {
+    // Acquire the process-wide fused launch slot. Synchronize the current stream
+    // first to ensure any previous fused callback on this stream has released
+    // the slot. If another fused kernel is in-flight on a different stream/thread,
+    // fall back to split.
+    cudaStreamSynchronize(stream);
+    int expected = 0;
+    bool acquiredSlot = g_fused_inflight.compare_exchange_strong(expected, 1);
+    if (!acquiredSlot)
+    {
+        configEligible = false;  // skip fused dispatch, fall through to split
+    }
+    }
+
+    if (configEligible)
+    {
 
 // V1 fused launch (static_6 only, __launch_bounds__(512, 4), higher occupancy).
 #define TRY_FUSED_V1_LAUNCH(T)                                                                     \
@@ -590,6 +614,20 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
 #undef FUSED_DISPATCH
 
     } // end if (configEligible)
+
+    if (fusedTaken)
+    {
+        // Release the fused launch slot after the kernel completes on this stream.
+        cudaLaunchHostFunc(stream, [](void*) {
+            g_fused_inflight.store(0, std::memory_order_release);
+        }, nullptr);
+    }
+    else if (configEligible)
+    {
+        // Fused dispatch was attempted but the launcher returned false (occupancy).
+        // Release the slot immediately since no fused kernel was launched.
+        g_fused_inflight.store(0, std::memory_order_release);
+    }
 
     if (!fusedTaken)
     {

@@ -1531,6 +1531,9 @@ fused_prologue_quantize_v1(
     static_assert(quantization_type == BlockScaleQuantizationType::FP16_TO_FP4,
         "fused_prologue_quantize_v1 only supports FP16_TO_FP4");
 
+    // Wait for programmatic stream dependencies (PDL) before reading input.
+    asm volatile("griddepcontrol.wait;");
+
     // ---- Phase 1: Amax reduction ----
     // Grid-stride loop over rows, compute per-thread absolute max, then block reduce.
     static constexpr int ElemsPerVec = 16 / sizeof(Type);
@@ -1684,6 +1687,9 @@ fused_prologue_quantize_v2(
 
     static_assert(quantization_type == BlockScaleQuantizationType::FP16_TO_FP4,
         "fused_prologue_quantize_v2 only supports FP16_TO_FP4");
+
+    // Wait for programmatic stream dependencies (PDL) before reading input.
+    asm volatile("griddepcontrol.wait;");
 
     // ---- Phase 1: Amax reduction (identical to v1) ----
     static constexpr int ElemsPerVec = 16 / sizeof(Type);
