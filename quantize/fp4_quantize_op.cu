@@ -39,47 +39,82 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <optional>
 
 #include "tllm_compat.cuh"
 #include "quantization.h"
 
-// Per-device guard: at most one fused spin-barrier kernel in-flight per device.
-// Concurrent fused launches on different streams/threads on the SAME device would
-// compete for SM residency and can deadlock the grid-wide spin barrier. Per-device
-// atomics allow independent devices to run fused kernels concurrently.
-// The callback registered via cudaLaunchHostFunc releases the slot after kernel completion.
-static constexpr int kMaxDevices = 16;
-static std::atomic<int> g_fused_inflight[kMaxDevices] = {};
+// Per-device fused launch guard.
+//
+// The fused kernel's spin-wait barrier requires all grid CTAs to be resident
+// simultaneously. Concurrent fused launches on different streams on the SAME
+// device would compete for SM residency and can deadlock. This guard ensures
+// at most one fused kernel is in-flight per device.
+//
+// Same-stream reuse: CUDA serializes work within a stream, so back-to-back
+// fused calls on the same stream cannot overlap. The guard tracks the owning
+// stream and allows reuse without waiting for the async callback.
+//
+// Per-device scoping: independent devices can run fused concurrently.
+// Uses a dynamic map (no hard device limit).
+
+struct FusedDeviceSlot {
+    std::atomic<int> locked{0};
+    std::atomic<uintptr_t> ownerStream{0};
+};
+
+static std::mutex g_fused_map_mutex;
+static std::unordered_map<int, std::unique_ptr<FusedDeviceSlot>> g_fused_slots;
+
+static FusedDeviceSlot& getDeviceSlot(int dev) {
+    std::lock_guard<std::mutex> lk(g_fused_map_mutex);
+    auto& ptr = g_fused_slots[dev];
+    if (!ptr) ptr = std::make_unique<FusedDeviceSlot>();
+    return *ptr;
+}
 
 // RAII guard: releases the per-device fused slot on scope exit (including exceptions).
 struct FusedSlotGuard {
-    int deviceIdx = -1;
+    FusedDeviceSlot* slot = nullptr;
     bool owns = false;
-    cudaStream_t stream = nullptr;
 
-    bool tryAcquire(int dev) {
-        if (dev < 0 || dev >= kMaxDevices) return false;
+    bool tryAcquire(int dev, cudaStream_t stream) {
+        auto& s = getDeviceSlot(dev);
+        uintptr_t streamVal = reinterpret_cast<uintptr_t>(stream);
+
+        // Same-stream reuse: if this stream already owns the slot, allow it.
+        // CUDA serializes work within a stream so overlapping launches can't happen.
+        if (s.locked.load(std::memory_order_acquire) == 1 &&
+            s.ownerStream.load(std::memory_order_acquire) == streamVal) {
+            slot = &s;
+            owns = false;  // don't release — the existing callback will handle it
+            return true;
+        }
+
+        // Try to acquire the slot.
         int expected = 0;
-        if (g_fused_inflight[dev].compare_exchange_strong(expected, 1)) {
-            deviceIdx = dev;
+        if (s.locked.compare_exchange_strong(expected, 1)) {
+            s.ownerStream.store(streamVal, std::memory_order_release);
+            slot = &s;
             owns = true;
             return true;
         }
         return false;
     }
 
-    void scheduleRelease(cudaStream_t s) {
-        // Schedule async release via host callback after kernel completes.
-        stream = s;
-        cudaLaunchHostFunc(s, &releaseCallback, reinterpret_cast<void*>(static_cast<intptr_t>(deviceIdx)));
-        owns = false;  // callback will handle release
+    void scheduleRelease(cudaStream_t stream) {
+        if (owns && slot) {
+            cudaLaunchHostFunc(stream, &releaseCallback, slot);
+            owns = false;
+        }
     }
 
     ~FusedSlotGuard() {
-        // Release immediately if not handed off to callback (exception/early return).
-        if (owns && deviceIdx >= 0) {
-            g_fused_inflight[deviceIdx].store(0, std::memory_order_release);
+        if (owns && slot) {
+            slot->ownerStream.store(0, std::memory_order_release);
+            slot->locked.store(0, std::memory_order_release);
         }
     }
 
@@ -89,10 +124,9 @@ struct FusedSlotGuard {
 
 private:
     static void CUDART_CB releaseCallback(void* userData) {
-        int dev = static_cast<int>(reinterpret_cast<intptr_t>(userData));
-        if (dev >= 0 && dev < kMaxDevices) {
-            g_fused_inflight[dev].store(0, std::memory_order_release);
-        }
+        auto* s = static_cast<FusedDeviceSlot*>(userData);
+        s->ownerStream.store(0, std::memory_order_release);
+        s->locked.store(0, std::memory_order_release);
     }
 };
 
@@ -584,10 +618,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
 
     if (configEligible)
     {
-    // Acquire the per-device fused launch slot. Non-blocking CAS: if another
-    // fused kernel is in-flight on this device, fall back to split immediately.
-    // No host-side synchronization needed — the CAS is instant.
-    if (!fusedGuard.tryAcquire(currentDevice))
+    // Acquire the per-device fused launch slot. Non-blocking: if another fused
+    // kernel is in-flight on this device from a different stream, fall back to
+    // split. Same-stream calls reuse the slot (CUDA serializes them).
+    if (!fusedGuard.tryAcquire(currentDevice, stream))
     {
         configEligible = false;  // another fused launch in-flight on this device
     }

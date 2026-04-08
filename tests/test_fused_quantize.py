@@ -589,10 +589,8 @@ def test_v2_static6_matches_v1(shape, dtype):
     p_v1, sf_v1, info_v1 = torch.ops.tllm_linear_lite.fp4_quantize_fused(
         x, 16, False, True, 0, 2688.0, 1e-12, 0, 0)
 
-    # Sync to release the per-device fused slot before the next fused call.
-    torch.cuda.synchronize()
-
     # V2 NONE path (forceV2=1 skips v1, directly launches v2 with Rule=NONE)
+    # Same-stream reuse: the guard allows this without waiting for the callback.
     p_v2, sf_v2, info_v2 = torch.ops.tllm_linear_lite.fp4_quantize_fused(
         x, 16, False, True, 0, 2688.0, 1e-12, 0, 1)
 
