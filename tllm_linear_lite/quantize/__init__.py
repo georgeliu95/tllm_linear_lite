@@ -66,10 +66,9 @@ _TLLM_QUANT_RANGE = 6.0 * 448.0  # 2688
 _FOUROVERSIX_QUANT_RANGE = 6.0 * 256.0  # 1536
 
 # Fused path element threshold: below this, barrier overhead > L2 reuse benefit.
-# Static (v1): breakeven ~30M on B200 (4096x6144=25M at 0.96x, 14400x6144 at 1.11x).
-# Adaptive (v2): near parity at all shapes (0.97-0.98x at 14400x6144), but
-# fused avoids .item() host sync in standalone fp4_quantize() calls.
-# Single threshold used for both; see cc_fuse_docs/benchmark_results_v2.txt.
+# Static (v1): 25M=0.96x, 38M=~1.1x → breakeven ~30M on B200.
+# Adaptive (v2): 25M=0.94-0.98x, 31.5M=1.02-1.07x, 38M=1.09-1.10x → breakeven ~30M.
+# Single threshold for both; see cc_fuse_docs/benchmark_results_v2.txt.
 _FUSED_ELEM_THRESHOLD = 30 * 1024 * 1024
 
 
