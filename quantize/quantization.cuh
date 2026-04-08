@@ -1664,34 +1664,16 @@ fused_prologue_quantize_v1(
 // Identical structure to v1 but with lower occupancy for higher register budget:
 //   __launch_bounds__(512, 2) → 64 regs/thread (vs 32 in v1)
 //
-// Template parameter AdaptiveScaleRule replaces bool UE8M0_SF:
-//   Rule == NONE  → dispatches to cvt_warp_fp16_to_fp4_impl_opt (same as v1)
-//   Rule != NONE  → dispatches to cvt_warp_fp16_to_fp4_adaptive (16-elts/thread)
-//
-// Grid: 1D, capped at numSMs × 2. Spin-wait safe because (512, 2) guarantees
-// 2 CTAs/SM resident → all CTAs in grid are resident.
-
-template <BlockScaleQuantizationType quantization_type, class Type, int SF_VEC_SIZE, AdaptiveScaleRule Rule>
-__global__ void
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
-    __launch_bounds__(512, 2) fused_prologue_quantize_v2(
-#else
-fused_prologue_quantize_v2(
-#endif
-        int32_t numRows, int32_t numCols, int32_t numPaddedCols, Type const* in,
-        float quantRange, float eps,
-        uint32_t* out, uint32_t* SFout, QuantizationSFLayout layout,
-        float* blockMaxBuf, int* retirementCount, float* globalScaleOut, int* readyFlag)
+// Phase 1 extracted as __noinline__ device function to force register release.
+// Without this, ptxas holds Phase 1 registers (R0-R31) live across the barrier
+// into Phase 2, inflating total register count from ~40 to ~63.
+template <class Type>
+__device__ __noinline__ void fused_phase1_amax_barrier(
+    int32_t numRows, int32_t numCols, Type const* in,
+    float quantRange, float eps,
+    float* blockMaxBuf, int* retirementCount, float* globalScaleOut, int* readyFlag)
 {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
-
-    static_assert(quantization_type == BlockScaleQuantizationType::FP16_TO_FP4,
-        "fused_prologue_quantize_v2 only supports FP16_TO_FP4");
-
-    // Wait for programmatic stream dependencies (PDL) before reading input.
-    asm volatile("griddepcontrol.wait;");
-
-    // ---- Phase 1: Amax reduction (identical to v1) ----
     static constexpr int ElemsPerVec = 16 / sizeof(Type);
     float threadMax = 0.f;
     for (int rowIdx = blockIdx.x; rowIdx < numRows; rowIdx += gridDim.x)
@@ -1708,15 +1690,13 @@ fused_prologue_quantize_v2(
         }
     }
     blockReduceMaxV2<float, 1>(&threadMax);
-    float blockMax = threadMax;
     if (threadIdx.x == 0)
     {
-        blockMaxBuf[blockIdx.x] = blockMax;
+        blockMaxBuf[blockIdx.x] = threadMax;
     }
 
     __threadfence();
 
-    // Last-block detection via atomic ticket.
     __shared__ bool isLastBlock;
     if (threadIdx.x == 0)
     {
@@ -1743,7 +1723,7 @@ fused_prologue_quantize_v2(
         }
     }
 
-    // ---- Grid-wide barrier: spin until global_scale is ready ----
+    // Grid-wide barrier: spin until global_scale is ready.
     if (threadIdx.x == 0)
     {
         if (!isLastBlock)
@@ -1752,6 +1732,38 @@ fused_prologue_quantize_v2(
         }
     }
     __syncthreads();
+#endif
+}
+
+// Template parameter AdaptiveScaleRule replaces bool UE8M0_SF:
+//   Rule == NONE  → dispatches to cvt_warp_fp16_to_fp4_impl_opt (same as v1)
+//   Rule != NONE  → dispatches to cvt_warp_fp16_to_fp4_adaptive (16-elts/thread)
+//
+// Grid: 1D, capped at numSMs × 2. Spin-wait safe because (512, 2) guarantees
+// 2 CTAs/SM resident → all CTAs in grid are resident.
+
+template <BlockScaleQuantizationType quantization_type, class Type, int SF_VEC_SIZE, AdaptiveScaleRule Rule>
+__global__ void
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    __launch_bounds__(512, 2) fused_prologue_quantize_v2(
+#else
+fused_prologue_quantize_v2(
+#endif
+        int32_t numRows, int32_t numCols, int32_t numPaddedCols, Type const* in,
+        float quantRange, float eps,
+        uint32_t* out, uint32_t* SFout, QuantizationSFLayout layout,
+        float* blockMaxBuf, int* retirementCount, float* globalScaleOut, int* readyFlag)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+
+    static_assert(quantization_type == BlockScaleQuantizationType::FP16_TO_FP4,
+        "fused_prologue_quantize_v2 only supports FP16_TO_FP4");
+
+    asm volatile("griddepcontrol.wait;");
+
+    // Phase 1: __noinline__ call forces register release after return.
+    fused_phase1_amax_barrier<Type>(numRows, numCols, in,
+        quantRange, eps, blockMaxBuf, retirementCount, globalScaleOut, readyFlag);
 
     // ---- Phase 2: Quantization with compile-time rule dispatch ----
     static constexpr int ELTS_PER_THREAD = CVT_OPT_ELTS_PER_THREAD;
