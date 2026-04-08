@@ -45,6 +45,7 @@
 #include "quantization.h"
 #include <cassert>
 #include <float.h>
+#include <unordered_map>
  
  using namespace tensorrt_llm::common;
  
@@ -453,6 +454,50 @@ template void computeGlobalAmax<__nv_bfloat16>(int m, int n, __nv_bfloat16 const
  #endif
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
+// Cached arch / occupancy helpers to avoid per-call CUDA driver queries.
+
+// Returns true if the current device is SM100+. Cached per device.
+static bool isSM100Plus()
+{
+    static thread_local std::unordered_map<int, bool> cache;
+    int deviceId = 0;
+    cudaGetDevice(&deviceId);
+    auto it = cache.find(deviceId);
+    if (it != cache.end()) return it->second;
+    int major = 0;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, deviceId);
+    bool result = major >= 10;
+    cache[deviceId] = result;
+    return result;
+}
+
+// Returns cached max active blocks per SM for a given kernel + block size.
+// Key: (kernelFunc pointer, blockSize).
+struct OccupancyKey {
+    const void* func;
+    int blockSize;
+    bool operator==(OccupancyKey const& o) const { return func == o.func && blockSize == o.blockSize; }
+};
+struct OccupancyKeyHash {
+    size_t operator()(OccupancyKey const& k) const {
+        return std::hash<const void*>()(k.func) ^ (std::hash<int>()(k.blockSize) << 1);
+    }
+};
+
+template <typename KernelFunc>
+static int cachedMaxActiveBlocks(KernelFunc func, int blockSize)
+{
+    static thread_local std::unordered_map<OccupancyKey, int, OccupancyKeyHash> cache;
+    OccupancyKey key{reinterpret_cast<const void*>(func), blockSize};
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
+    int maxActive = 0;
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&maxActive, func, blockSize, 0);
+    cache[key] = maxActive;
+    return maxActive;
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
 // Fused Prologue + Quantization launcher
 
 template <typename T, int SF_VEC_SIZE>
@@ -472,16 +517,8 @@ bool invokeFusedPrologueQuantization(
     if (useUE8M0)
         return false;
 
-    // Runtime arch check: fused kernel requires SM100+ (PTX e2m1 instructions).
-    // On pre-SM100, the kernel body is empty (#ifdef __CUDA_ARCH__ >= 1000).
-    {
-        int deviceId = 0;
-        cudaGetDevice(&deviceId);
-        int major = 0;
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, deviceId);
-        if (major < 10)
-            return false;
-    }
+    if (!isSM100Plus())
+        return false;
 
     int numBlocksForM = layout == QuantizationSFLayout::SWIZZLED ? PadUpFn(m, 128) : m;
     dim3 block(std::min(int(n / CVT_OPT_ELTS_PER_THREAD), 512));
@@ -497,7 +534,7 @@ bool invokeFusedPrologueQuantization(
     }
     else
     {
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&maxActiveBlocksPerSM, kernelFunc, block.x, 0);
+        maxActiveBlocksPerSM = cachedMaxActiveBlocks(kernelFunc, block.x);
     }
     if (maxActiveBlocksPerSM * multiProcessorCount < static_cast<int>(grid.x))
     {
@@ -567,15 +604,8 @@ bool invokeFusedPrologueQuantizationV2(
     if constexpr (SF_VEC_SIZE != 16)
         return false;
 
-    // Runtime arch check: SM100+ required.
-    {
-        int deviceId = 0;
-        cudaGetDevice(&deviceId);
-        int major = 0;
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, deviceId);
-        if (major < 10)
-            return false;
-    }
+    if (!isSM100Plus())
+        return false;
 
     int numBlocksForM = layout == QuantizationSFLayout::SWIZZLED ? PadUpFn(m, 128) : m;
     dim3 block(std::min(int(n / CVT_OPT_ELTS_PER_THREAD), 512));
@@ -585,10 +615,6 @@ bool invokeFusedPrologueQuantizationV2(
     auto* kernelFunc = &fused_prologue_quantize_v2<BlockScaleQuantizationType::FP16_TO_FP4, T, SF_VEC_SIZE, Rule>;
 
     // Occupancy safety gate: ensure full-grid residency for spin-wait barrier.
-    // Same pattern as v1 launcher — fall back to split if residency is insufficient.
-    // __launch_bounds__(512, 2) guarantees ≤ 64 regs/thread, so this gate should
-    // always pass in isolation on SM100+. It provides safety if concurrent device
-    // work reduces available SM residency.
     int maxActiveBlocksPerSM = 0;
     if (testMaxActiveBlocks > 0)
     {
@@ -596,7 +622,7 @@ bool invokeFusedPrologueQuantizationV2(
     }
     else
     {
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&maxActiveBlocksPerSM, kernelFunc, block.x, 0);
+        maxActiveBlocksPerSM = cachedMaxActiveBlocks(kernelFunc, block.x);
     }
     if (maxActiveBlocksPerSM * multiProcessorCount < static_cast<int>(grid.x))
     {
