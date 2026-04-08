@@ -1735,41 +1735,21 @@ __device__ __noinline__ void fused_phase1_amax_barrier(
 #endif
 }
 
-// Template parameter AdaptiveScaleRule replaces bool UE8M0_SF:
-//   Rule == NONE  → dispatches to cvt_warp_fp16_to_fp4_impl_opt (same as v1)
-//   Rule != NONE  → dispatches to cvt_warp_fp16_to_fp4_adaptive (16-elts/thread)
-//
-// Grid: 1D, capped at numSMs × 2. Spin-wait safe because (512, 2) guarantees
-// 2 CTAs/SM resident → all CTAs in grid are resident.
-
+// Phase 2 extracted as __noinline__ device function.
+// Both phases as __noinline__ ensures no registers are live across the Phase 1→2
+// boundary. All parameters are reloaded from kernel constant memory at each call.
+// Total regs = max(Phase1, Phase2) instead of Phase1 + Phase2.
 template <BlockScaleQuantizationType quantization_type, class Type, int SF_VEC_SIZE, AdaptiveScaleRule Rule>
-__global__ void
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
-    __launch_bounds__(512, 2) fused_prologue_quantize_v2(
-#else
-fused_prologue_quantize_v2(
-#endif
-        int32_t numRows, int32_t numCols, int32_t numPaddedCols, Type const* in,
-        float quantRange, float eps,
-        uint32_t* out, uint32_t* SFout, QuantizationSFLayout layout,
-        float* blockMaxBuf, int* retirementCount, float* globalScaleOut, int* readyFlag)
+__device__ __noinline__ void fused_phase2_quantize(
+    int32_t numRows, int32_t numCols, int32_t numPaddedCols, Type const* in,
+    uint32_t* out, uint32_t* SFout, QuantizationSFLayout layout,
+    float* globalScaleOut)
 {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
-
-    static_assert(quantization_type == BlockScaleQuantizationType::FP16_TO_FP4,
-        "fused_prologue_quantize_v2 only supports FP16_TO_FP4");
-
-    asm volatile("griddepcontrol.wait;");
-
-    // Phase 1: __noinline__ call forces register release after return.
-    fused_phase1_amax_barrier<Type>(numRows, numCols, in,
-        quantRange, eps, blockMaxBuf, retirementCount, globalScaleOut, readyFlag);
-
-    // ---- Phase 2: Quantization with compile-time rule dispatch ----
     static constexpr int ELTS_PER_THREAD = CVT_OPT_ELTS_PER_THREAD;
-    using PackedVec = PackedVec_Opt<Type>;
+    using PackedVecT = PackedVec_Opt<Type>;
     static constexpr int CVT_NUM_THREADS_PER_SF = SF_VEC_SIZE / ELTS_PER_THREAD;
-    static_assert(sizeof(PackedVec) == sizeof(Type) * ELTS_PER_THREAD, "Vec size mismatch");
+    static_assert(sizeof(PackedVecT) == sizeof(Type) * ELTS_PER_THREAD, "Vec size mismatch");
     static_assert(CVT_NUM_THREADS_PER_SF == 1 || CVT_NUM_THREADS_PER_SF == 2,
         "v2 only supports SF_VEC_SIZE of 16 or 32");
 
@@ -1810,24 +1790,59 @@ fused_prologue_quantize_v2(
             }
             else
             {
-                PackedVec in_vec;
-                load_256bit(&in_vec, reinterpret_cast<char const*>(in) + inOffset * sizeof(PackedVec));
+                PackedVecT in_vec;
+                load_256bit(&in_vec, reinterpret_cast<char const*>(in) + inOffset * sizeof(PackedVecT));
 
                 if constexpr (Rule == AdaptiveScaleRule::NONE)
                 {
-                    // Static path: same as v1.
                     reinterpret_cast<uint64_t*>(out)[outOffset]
                         = cvt_warp_fp16_to_fp4_impl_opt<Type, SF_VEC_SIZE, false>(in_vec, SFScaleVal, sf_out);
                 }
                 else
                 {
-                    // Adaptive path: compile-time rule dispatch.
                     reinterpret_cast<uint64_t*>(out)[outOffset]
                         = cvt_warp_fp16_to_fp4_adaptive<Type, SF_VEC_SIZE, Rule>(in_vec, SFScaleVal, sf_out);
                 }
             }
         }
     }
+#endif
+}
+
+// Template parameter AdaptiveScaleRule replaces bool UE8M0_SF:
+//   Rule == NONE  → dispatches to cvt_warp_fp16_to_fp4_impl_opt (same as v1)
+//   Rule != NONE  → dispatches to cvt_warp_fp16_to_fp4_adaptive (16-elts/thread)
+//
+// Grid: 1D, capped at numSMs × 2. Spin-wait safe because (512, 2) guarantees
+// 2 CTAs/SM resident → all CTAs in grid are resident.
+
+template <BlockScaleQuantizationType quantization_type, class Type, int SF_VEC_SIZE, AdaptiveScaleRule Rule>
+__global__ void
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    __launch_bounds__(512, 3) fused_prologue_quantize_v2(
+#else
+fused_prologue_quantize_v2(
+#endif
+        int32_t numRows, int32_t numCols, int32_t numPaddedCols, Type const* in,
+        float quantRange, float eps,
+        uint32_t* out, uint32_t* SFout, QuantizationSFLayout layout,
+        float* blockMaxBuf, int* retirementCount, float* globalScaleOut, int* readyFlag)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+
+    static_assert(quantization_type == BlockScaleQuantizationType::FP16_TO_FP4,
+        "fused_prologue_quantize_v2 only supports FP16_TO_FP4");
+
+    asm volatile("griddepcontrol.wait;");
+
+    // Phase 1: __noinline__ call — registers released on return.
+    fused_phase1_amax_barrier<Type>(numRows, numCols, in,
+        quantRange, eps, blockMaxBuf, retirementCount, globalScaleOut, readyFlag);
+
+    // Phase 2: __noinline__ call — params reloaded from constant memory, no cross-call spill.
+    fused_phase2_quantize<quantization_type, Type, SF_VEC_SIZE, Rule>(
+        numRows, numCols, numPaddedCols, in, out, SFout, layout, globalScaleOut);
+
     asm volatile("griddepcontrol.launch_dependents;");
 #endif
 }

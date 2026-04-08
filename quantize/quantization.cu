@@ -609,12 +609,10 @@ bool invokeFusedPrologueQuantizationV2(
 
     int numBlocksForM = layout == QuantizationSFLayout::SWIZZLED ? PadUpFn(m, 128) : m;
     dim3 block(std::min(int(n / CVT_OPT_ELTS_PER_THREAD), 512));
-    // Grid capped at numSMs × 2 (matching launch_bounds minBlocks=2).
-    dim3 grid(std::min(numBlocksForM, multiProcessorCount * 2));
 
     auto* kernelFunc = &fused_prologue_quantize_v2<BlockScaleQuantizationType::FP16_TO_FP4, T, SF_VEC_SIZE, Rule>;
 
-    // Occupancy safety gate: ensure full-grid residency for spin-wait barrier.
+    // Occupancy safety gate: cap grid at actual occupancy for spin-wait barrier.
     int maxActiveBlocksPerSM = 0;
     if (testMaxActiveBlocks > 0)
     {
@@ -624,10 +622,12 @@ bool invokeFusedPrologueQuantizationV2(
     {
         maxActiveBlocksPerSM = cachedMaxActiveBlocks(kernelFunc, block.x);
     }
-    if (maxActiveBlocksPerSM * multiProcessorCount < static_cast<int>(grid.x))
+    int maxTotalBlocks = maxActiveBlocksPerSM * multiProcessorCount;
+    if (maxTotalBlocks < 1)
     {
         return false;
     }
+    dim3 grid(std::min(numBlocksForM, maxTotalBlocks));
 
     cudaLaunchConfig_t config;
     config.gridDim = grid;
