@@ -844,30 +844,36 @@ def test_multistream_no_workspace_aliasing():
 # ---------------------------------------------------------------------------
 
 NEAR_THRESHOLD_SHAPES = [
-    (4096, 6144),   # 25.2M elements (below 30M threshold)
-    (5120, 6144),   # 31.5M elements (just above 30M threshold)
-    (6144, 6144),   # 37.7M elements (above threshold)
-    (8192, 6144),   # 50.3M elements (well above threshold)
+    (4096, 6144),   # 25.2M elements (below 30M threshold → split)
+    (5120, 6144),   # 31,457,280 elements = exactly 30*1024*1024 (at threshold → fused)
+    (6144, 6144),   # 37.7M elements (above threshold → fused)
+    (8192, 6144),   # 50.3M elements (well above threshold → fused)
 ]
 
 
 def _benchmark_adaptive_shapes(shapes, title, warmup=20, repeat=100):
-    """Benchmark helper: fused v2 adaptive vs split for a given shape list."""
+    """Benchmark helper: fused v2 adaptive vs split for a given shape list.
+
+    Reports two routing columns:
+    - DefaultRoute: the Python threshold decision from resolve_quantize_path()
+    - LauncherRoute: the actual C++ launcher decision from query_actual_route()
+    """
     print()
-    print("=" * 120)
+    print("=" * 130)
     print(title)
-    print("=" * 120)
+    print("=" * 130)
     header = (f"{'Shape':>15} {'Elems':>8} {'Rule':>8} {'Split(us)':>10} {'Fused(us)':>10} "
-              f"{'Speedup':>8} {'Route':>8}")
+              f"{'Speedup':>8} {'DefaultRoute':>14} {'LauncherRoute':>14}")
     print(header)
-    print("-" * 120)
+    print("-" * 130)
 
     for m, n in shapes:
         for rule_int, rule_name in [(1, "MSE"), (2, "MAE"), (3, "ABS_MAX")]:
             x = torch.randn(m, n, dtype=torch.bfloat16, device="cuda")
             qr = 1536.0
             elems = m * n
-            actual_route = query_actual_route(x, scale_rule=rule_name.lower())
+            default_route = resolve_quantize_path(x, scale_rule=rule_name.lower())
+            launcher_route = query_actual_route(x, scale_rule=rule_name.lower())
 
             def split_fn():
                 buf = torch.ops.tllm_linear_lite.calculate_global_amax(x, qr, 1e-12)
@@ -882,9 +888,9 @@ def _benchmark_adaptive_shapes(shapes, title, warmup=20, repeat=100):
             speedup = split_us / fused_us
 
             print(f"({m:>5},{n})  {elems/1e6:>6.1f}M  {rule_name:>8}  {split_us:>8.1f}  {fused_us:>8.1f}  "
-                  f"{speedup:>7.2f}x  {actual_route:>8}")
+                  f"{speedup:>7.2f}x  {default_route:>14} {launcher_route:>14}")
 
-    print("=" * 120)
+    print("=" * 130)
 
 
 def benchmark_fused_v2_adaptive(warmup=20, repeat=100):

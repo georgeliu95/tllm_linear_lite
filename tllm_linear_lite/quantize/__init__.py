@@ -67,7 +67,10 @@ _FOUROVERSIX_QUANT_RANGE = 6.0 * 256.0  # 1536
 
 # Fused path element threshold: below this, barrier overhead > L2 reuse benefit.
 # Static (v1): 25M=0.96x, 38M=~1.1x → breakeven ~30M on B200.
-# Adaptive (v2): 25M=0.94-0.98x, 31.5M=1.02-1.07x, 38M=1.09-1.10x → breakeven ~30M.
+# Adaptive (v2, from benchmark_v2_adaptive_near_threshold.log):
+#   25.2M=0.98-1.02x (DefaultRoute=split), 31.5M=1.02-1.04x (DefaultRoute=fused),
+#   37.7M=1.02-1.14x (fused clear win).
+# Note: 5120*6144 = 31,457,280 = exactly 30*1024*1024 → routes to fused.
 # Single threshold for both; see cc_fuse_docs/benchmark_results_v2.txt.
 _FUSED_ELEM_THRESHOLD = 30 * 1024 * 1024
 
