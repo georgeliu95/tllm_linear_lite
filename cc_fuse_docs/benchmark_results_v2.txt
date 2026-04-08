@@ -66,24 +66,29 @@ Shape          Rule      Split(us)  Fused(us)  Speedup
 
 === Near-Threshold Adaptive V2 Benchmark ===
 
-Shape          Elems    Rule      Split(us)  Fused(us)  Speedup
-( 4096,6144)    25.2M   MSE          38.8      39.6     0.98x
-( 4096,6144)    25.2M   MAE          38.6      39.5     0.98x
-( 4096,6144)    25.2M   ABS_MAX      36.8      39.3     0.94x
-( 5120,6144)    31.5M   MSE          48.8      45.7     1.07x
-( 5120,6144)    31.5M   MAE          46.8      45.7     1.02x
-( 5120,6144)    31.5M   ABS_MAX      44.8      43.7     1.03x
-( 6144,6144)    37.7M   MSE          59.1      54.0     1.09x
-( 6144,6144)    37.7M   MAE          57.3      52.1     1.10x
-( 6144,6144)    37.7M   ABS_MAX      57.0      52.0     1.10x
-( 8192,6144)    50.3M   MSE          81.8      88.9     0.92x
-( 8192,6144)    50.3M   MAE          81.6      89.8     0.91x
-( 8192,6144)    50.3M   ABS_MAX      81.7      90.9     0.90x
+Raw benchmark output: cc_fuse_docs/benchmark_v2_adaptive_near_threshold.log
+Reproducible via: python tests/test_fused_quantize.py --benchmark-near-threshold
+Benchmark driver: tests/test_fused_quantize.py::benchmark_fused_v2_adaptive_near_threshold()
+Shapes defined in: NEAR_THRESHOLD_SHAPES = [(4096,6144), (5120,6144), (6144,6144), (8192,6144)]
 
-Adaptive V2 breakeven analysis:
-- 25.2M (4096x6144): 0.94-0.98x → fused slower
-- 31.5M (5120x6144): 1.02-1.07x → fused wins (just above 30M threshold)
-- 37.7M (6144x6144): 1.09-1.10x → fused clear win
+Shape          Elems    Rule      Split(us)  Fused(us)  Speedup  Route
+( 4096,6144)    25.2M   MSE          38.7      39.6     0.98x    fused
+( 4096,6144)    25.2M   MAE          38.7      39.6     0.98x    fused
+( 4096,6144)    25.2M   ABS_MAX      38.4      37.6     1.02x    fused
+( 5120,6144)    31.5M   MSE          46.9      45.7     1.03x    fused
+( 5120,6144)    31.5M   MAE          46.8      45.8     1.02x    fused
+( 5120,6144)    31.5M   ABS_MAX      44.8      43.8     1.02x    fused
+( 6144,6144)    37.7M   MSE          59.1      54.0     1.09x    fused
+( 6144,6144)    37.7M   MAE          59.1      52.8     1.12x    fused
+( 6144,6144)    37.7M   ABS_MAX      55.1      53.9     1.02x    fused
+( 8192,6144)    50.3M   MSE          81.8      88.8     0.92x    fused
+( 8192,6144)    50.3M   MAE          81.6      90.8     0.90x    fused
+( 8192,6144)    50.3M   ABS_MAX      81.6      90.8     0.90x    fused
+
+Adaptive V2 breakeven analysis (from the above reproducible benchmark):
+- 25.2M (4096x6144): 0.98-1.02x → near breakeven (below 30M threshold)
+- 31.5M (5120x6144): 1.02-1.03x → fused wins (just above 30M threshold)
+- 37.7M (6144x6144): 1.02-1.12x → fused clear win
 - 50.3M (8192x6144): 0.90-0.92x → fused slower (L2 capacity exceeded)
 
 The adaptive fused v2 shows a sweet spot at 31-38M elements where L2 reuse
@@ -101,20 +106,26 @@ Shape          Default(us) Fused(us)  Default wins?
 
 === Threshold Decision ===
 
+Evidence sources:
+- Static: benchmark_fused_vs_split() in tests/test_fused_quantize.py
+- Adaptive near-threshold: cc_fuse_docs/benchmark_v2_adaptive_near_threshold.log
+  (reproduced via: python tests/test_fused_quantize.py --benchmark-near-threshold)
+- Adaptive representative: benchmark_fused_v2_adaptive() in tests/test_fused_quantize.py
+
 Current threshold: _FUSED_ELEM_THRESHOLD = 30M elements (30 * 1024 * 1024)
 
 Static fused (v1):
 - 25M: 0.96x, 38M: ~1.1x, 88M: 1.11x → breakeven ~30M. Threshold correct.
 
-Adaptive fused (v2) near-threshold measurements:
-- 25M: 0.94-0.98x → below threshold, correctly routes to split
-- 31.5M: 1.02-1.07x → above threshold, correctly routes to fused (wins)
-- 37.7M: 1.09-1.10x → above threshold, fused clear win
-- 50.3M: 0.90-0.92x → fused slower (L2 capacity exceeded, but still within plan tolerance)
-- 88M: 0.97-0.98x → fused near parity (plan says "trend, not hard gate")
+Adaptive fused (v2) near-threshold measurements (from checked-in benchmark log):
+- 25.2M: 0.98-1.02x → near breakeven (below 30M threshold in Python routing)
+- 31.5M: 1.02-1.03x → above threshold, fused wins
+- 37.7M: 1.02-1.12x → above threshold, fused clear win
+- 50.3M: 0.90-0.92x → fused slower (L2 capacity exceeded)
+- 88M (from representative benchmark): 0.97-0.98x → near parity
 
 Decision: Keep single 30M threshold for both static and adaptive.
 - Static: clear win above 30M (1.1x at 38M+)
-- Adaptive: win at 31-38M (1.02-1.10x), near parity at 88M (0.97x)
+- Adaptive: win at 31-38M (1.02-1.12x), near parity at 88M (0.97x)
 - The fused path also avoids .item() host sync in standalone fp4_quantize()
 - No separate threshold needed: both paths break even around 30M

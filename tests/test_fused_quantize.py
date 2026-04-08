@@ -843,22 +843,30 @@ def test_multistream_no_workspace_aliasing():
 # V2 Benchmarks
 # ---------------------------------------------------------------------------
 
-def benchmark_fused_v2_adaptive(warmup=20, repeat=100):
-    """AC-9: Benchmark fused v2 adaptive vs split adaptive."""
-    peak_bw = _get_peak_bw()
+NEAR_THRESHOLD_SHAPES = [
+    (4096, 6144),   # 25.2M elements (below 30M threshold)
+    (5120, 6144),   # 31.5M elements (just above 30M threshold)
+    (6144, 6144),   # 37.7M elements (above threshold)
+    (8192, 6144),   # 50.3M elements (well above threshold)
+]
+
+
+def _benchmark_adaptive_shapes(shapes, title, warmup=20, repeat=100):
+    """Benchmark helper: fused v2 adaptive vs split for a given shape list."""
     print()
-    print("=" * 110)
-    print(f"Fused V2 Adaptive vs Split Adaptive Benchmark (bf16, peak BW={peak_bw:.2f} TB/s)")
-    print("=" * 110)
-    header = (f"{'Shape':>15} {'Rule':>8} {'Split(us)':>10} {'Fused(us)':>10} "
+    print("=" * 120)
+    print(title)
+    print("=" * 120)
+    header = (f"{'Shape':>15} {'Elems':>8} {'Rule':>8} {'Split(us)':>10} {'Fused(us)':>10} "
               f"{'Speedup':>8} {'Route':>8}")
     print(header)
-    print("-" * 110)
+    print("-" * 120)
 
-    for m, n in SHAPES:
+    for m, n in shapes:
         for rule_int, rule_name in [(1, "MSE"), (2, "MAE"), (3, "ABS_MAX")]:
             x = torch.randn(m, n, dtype=torch.bfloat16, device="cuda")
             qr = 1536.0
+            elems = m * n
             actual_route = query_actual_route(x, scale_rule=rule_name.lower())
 
             def split_fn():
@@ -873,10 +881,30 @@ def benchmark_fused_v2_adaptive(warmup=20, repeat=100):
             fused_us = _time_fn(fused_fn, warmup, repeat)
             speedup = split_us / fused_us
 
-            print(f"({m:>5},{n})  {rule_name:>8}  {split_us:>8.1f}  {fused_us:>8.1f}  "
+            print(f"({m:>5},{n})  {elems/1e6:>6.1f}M  {rule_name:>8}  {split_us:>8.1f}  {fused_us:>8.1f}  "
                   f"{speedup:>7.2f}x  {actual_route:>8}")
 
-    print("=" * 110)
+    print("=" * 120)
+
+
+def benchmark_fused_v2_adaptive(warmup=20, repeat=100):
+    """AC-9: Benchmark fused v2 adaptive vs split adaptive (representative shapes)."""
+    _benchmark_adaptive_shapes(
+        SHAPES,
+        f"Fused V2 Adaptive vs Split Adaptive — Representative Shapes (bf16)",
+        warmup, repeat)
+
+
+def benchmark_fused_v2_adaptive_near_threshold(warmup=20, repeat=100):
+    """AC-9: Benchmark fused v2 adaptive vs split at near-threshold shapes.
+
+    Measures around the 30M element breakeven to validate threshold decision.
+    Output of this function is saved as cc_fuse_docs/benchmark_v2_adaptive_near_threshold.log.
+    """
+    _benchmark_adaptive_shapes(
+        NEAR_THRESHOLD_SHAPES,
+        f"Fused V2 Adaptive vs Split Adaptive — Near-Threshold Shapes (bf16, threshold=30M)",
+        warmup, repeat)
 
 
 def benchmark_v2_vs_v1_static(warmup=20, repeat=100):
@@ -917,6 +945,9 @@ if __name__ == "__main__":
         benchmark_fused_vs_split()
         benchmark_linear_activation()
         benchmark_fused_v2_adaptive()
+        benchmark_fused_v2_adaptive_near_threshold()
         benchmark_v2_vs_v1_static()
+    elif "--benchmark-near-threshold" in sys.argv:
+        benchmark_fused_v2_adaptive_near_threshold()
     else:
         pytest.main([__file__, "-v"])
