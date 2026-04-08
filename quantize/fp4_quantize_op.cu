@@ -44,13 +44,57 @@
 #include "tllm_compat.cuh"
 #include "quantization.h"
 
-// Process-wide guard: at most one fused spin-barrier kernel in-flight at a time.
-// Concurrent fused launches on different streams/threads would compete for SM
-// residency and can deadlock the grid-wide spin barrier. This atomic ensures
-// only one fused launch is active; concurrent callers fall back to split.
-// The callback registered via cudaLaunchHostFunc releases the slot after the
-// kernel completes.
-static std::atomic<int> g_fused_inflight{0};
+// Per-device guard: at most one fused spin-barrier kernel in-flight per device.
+// Concurrent fused launches on different streams/threads on the SAME device would
+// compete for SM residency and can deadlock the grid-wide spin barrier. Per-device
+// atomics allow independent devices to run fused kernels concurrently.
+// The callback registered via cudaLaunchHostFunc releases the slot after kernel completion.
+static constexpr int kMaxDevices = 16;
+static std::atomic<int> g_fused_inflight[kMaxDevices] = {};
+
+// RAII guard: releases the per-device fused slot on scope exit (including exceptions).
+struct FusedSlotGuard {
+    int deviceIdx = -1;
+    bool owns = false;
+    cudaStream_t stream = nullptr;
+
+    bool tryAcquire(int dev) {
+        if (dev < 0 || dev >= kMaxDevices) return false;
+        int expected = 0;
+        if (g_fused_inflight[dev].compare_exchange_strong(expected, 1)) {
+            deviceIdx = dev;
+            owns = true;
+            return true;
+        }
+        return false;
+    }
+
+    void scheduleRelease(cudaStream_t s) {
+        // Schedule async release via host callback after kernel completes.
+        stream = s;
+        cudaLaunchHostFunc(s, &releaseCallback, reinterpret_cast<void*>(static_cast<intptr_t>(deviceIdx)));
+        owns = false;  // callback will handle release
+    }
+
+    ~FusedSlotGuard() {
+        // Release immediately if not handed off to callback (exception/early return).
+        if (owns && deviceIdx >= 0) {
+            g_fused_inflight[deviceIdx].store(0, std::memory_order_release);
+        }
+    }
+
+    FusedSlotGuard() = default;
+    FusedSlotGuard(FusedSlotGuard const&) = delete;
+    FusedSlotGuard& operator=(FusedSlotGuard const&) = delete;
+
+private:
+    static void CUDART_CB releaseCallback(void* userData) {
+        int dev = static_cast<int>(reinterpret_cast<intptr_t>(userData));
+        if (dev >= 0 && dev < kMaxDevices) {
+            g_fused_inflight[dev].store(0, std::memory_order_release);
+        }
+    }
+};
 
 // ---------------------------------------------------------------------------
 // Convenience macros (replaces tensorrt_llm/thop/thUtils.h)
@@ -506,10 +550,20 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
         }
     };
     // Thread-local prevents cross-thread aliasing.
+    // Bounded to kMaxWsCacheEntries to avoid leaking memory from short-lived streams.
+    static constexpr size_t kMaxWsCacheEntries = 32;
     thread_local std::unordered_map<WsKey, FusedWorkspace, WsKeyHash> ws_cache;
 
     int currentDevice = self.get_device();
     WsKey wsKey{currentDevice, reinterpret_cast<uintptr_t>(stream)};
+
+    // Evict oldest entries if cache is too large (prevents memory leak from
+    // short-lived streams).
+    if (ws_cache.size() >= kMaxWsCacheEntries && ws_cache.find(wsKey) == ws_cache.end())
+    {
+        ws_cache.erase(ws_cache.begin());
+    }
+
     auto& ws = ws_cache[wsKey];
 
     if (ws.capacity < gridX)
@@ -526,19 +580,16 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
     TORCH_CHECK(cudaMemsetAsync(ws.readyFlag.data_ptr<int>(), 0, sizeof(int), stream) == cudaSuccess);
 
     bool fusedTaken = false;
+    FusedSlotGuard fusedGuard;
 
     if (configEligible)
     {
-    // Acquire the process-wide fused launch slot. Synchronize the current stream
-    // first to ensure any previous fused callback on this stream has released
-    // the slot. If another fused kernel is in-flight on a different stream/thread,
-    // fall back to split.
-    cudaStreamSynchronize(stream);
-    int expected = 0;
-    bool acquiredSlot = g_fused_inflight.compare_exchange_strong(expected, 1);
-    if (!acquiredSlot)
+    // Acquire the per-device fused launch slot. Non-blocking CAS: if another
+    // fused kernel is in-flight on this device, fall back to split immediately.
+    // No host-side synchronization needed — the CAS is instant.
+    if (!fusedGuard.tryAcquire(currentDevice))
     {
-        configEligible = false;  // skip fused dispatch, fall through to split
+        configEligible = false;  // another fused launch in-flight on this device
     }
     }
 
@@ -617,17 +668,11 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
 
     if (fusedTaken)
     {
-        // Release the fused launch slot after the kernel completes on this stream.
-        cudaLaunchHostFunc(stream, [](void*) {
-            g_fused_inflight.store(0, std::memory_order_release);
-        }, nullptr);
+        // Schedule async release of the per-device slot after kernel completes.
+        fusedGuard.scheduleRelease(stream);
     }
-    else if (configEligible)
-    {
-        // Fused dispatch was attempted but the launcher returned false (occupancy).
-        // Release the slot immediately since no fused kernel was launched.
-        g_fused_inflight.store(0, std::memory_order_release);
-    }
+    // If !fusedTaken but configEligible, the RAII guard releases the slot immediately
+    // in its destructor (including on exception paths).
 
     if (!fusedTaken)
     {
