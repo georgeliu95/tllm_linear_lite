@@ -672,6 +672,100 @@ INSTANTIATE_FUSED_V2(__nv_bfloat16, ABS_MAX)
 #endif
 #undef INSTANTIATE_FUSED_V2
 
+////////////////////////////////////////////////////////////////////////////////////////////////////
+// V3 fused launcher: 8 elts/thread, 2D grid, __launch_bounds__(512, 3).
+
+template <typename T, int SF_VEC_SIZE, AdaptiveScaleRule Rule>
+bool invokeFusedPrologueQuantizationV3(
+    int m, int n, T const* input,
+    float quantRange, float eps,
+    int64_t* output, int32_t* SFOutput,
+    QuantizationSFLayout layout,
+    int multiProcessorCount,
+    float* blockMaxBuf, int* retirementCount, float* globalScaleOut, int* readyFlag,
+    cudaStream_t stream,
+    int testMaxActiveBlocks)
+{
+    if constexpr (SF_VEC_SIZE != 16)
+        return false;
+
+    if (!isSM100Plus())
+        return false;
+
+    // 8 elts/thread → blockDim.x = min(n/8, 512)
+    dim3 block(std::min(int(n / CVT_ELTS_PER_THREAD), 512));
+
+    // Number of column tiles
+    bool isSfSwizzled = layout == QuantizationSFLayout::SWIZZLED;
+    int numColsForSf = isSfSwizzled ? PadUpFn(n, 4 * SF_VEC_SIZE) : n;
+    int numColThreadsForSf = numColsForSf / CVT_ELTS_PER_THREAD;
+    int numColTiles = (numColThreadsForSf + block.x - 1) / block.x;
+
+    auto* kernelFunc = &fused_prologue_quantize_v3<BlockScaleQuantizationType::FP16_TO_FP4, T, SF_VEC_SIZE, Rule>;
+
+    // Occupancy safety gate
+    int maxActiveBlocksPerSM = 0;
+    if (testMaxActiveBlocks > 0)
+    {
+        maxActiveBlocksPerSM = testMaxActiveBlocks;
+    }
+    else
+    {
+        maxActiveBlocksPerSM = cachedMaxActiveBlocks(kernelFunc, block.x);
+    }
+    int maxTotalBlocks = maxActiveBlocksPerSM * multiProcessorCount;
+
+    int numBlocksForM = isSfSwizzled ? PadUpFn(m, 128) : m;
+    dim3 grid;
+    grid.y = numColTiles;
+    grid.x = std::min(numBlocksForM, maxTotalBlocks / static_cast<int>(grid.y));
+
+    if (static_cast<int>(grid.x) < 1 || static_cast<int>(grid.x * grid.y) > maxTotalBlocks)
+    {
+        return false;
+    }
+
+    cudaLaunchConfig_t config;
+    config.gridDim = grid;
+    config.blockDim = block;
+    config.dynamicSmemBytes = 0;
+    config.stream = stream;
+    cudaLaunchAttribute attrs[1];
+    attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attrs[0].val.programmaticStreamSerializationAllowed = tensorrt_llm::common::getEnvEnablePDL();
+    config.numAttrs = 1;
+    config.attrs = attrs;
+
+    TLLM_CUDA_CHECK(cudaLaunchKernelEx(&config, kernelFunc,
+        m, n, n, input,
+        quantRange, eps,
+        reinterpret_cast<uint32_t*>(output), reinterpret_cast<uint32_t*>(SFOutput), layout,
+        blockMaxBuf, retirementCount, globalScaleOut, readyFlag));
+
+    return true;
+}
+
+// Explicit instantiations for v3 fused launcher: 3 adaptive rules × 2 dtypes.
+#define INSTANTIATE_FUSED_V3(T, RULE) \
+    template bool invokeFusedPrologueQuantizationV3<T, 16, AdaptiveScaleRule::RULE>( \
+        int m, int n, T const* input, \
+        float quantRange, float eps, \
+        int64_t* output, int32_t* SFOutput, \
+        QuantizationSFLayout layout, \
+        int multiProcessorCount, \
+        float* blockMaxBuf, int* retirementCount, float* globalScaleOut, int* readyFlag, \
+        cudaStream_t stream, int testMaxActiveBlocks);
+
+INSTANTIATE_FUSED_V3(half, MSE)
+INSTANTIATE_FUSED_V3(half, MAE)
+INSTANTIATE_FUSED_V3(half, ABS_MAX)
+#ifdef ENABLE_BF16
+INSTANTIATE_FUSED_V3(__nv_bfloat16, MSE)
+INSTANTIATE_FUSED_V3(__nv_bfloat16, MAE)
+INSTANTIATE_FUSED_V3(__nv_bfloat16, ABS_MAX)
+#endif
+#undef INSTANTIATE_FUSED_V3
+
  } // namespace kernels
 
  TRTLLM_NAMESPACE_END

@@ -1821,6 +1821,167 @@ fused_prologue_quantize_v2(
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
+// Fused Prologue + Quantization V3 (adaptive only, 8 elts/thread, higher occupancy)
+//
+// Same two-phase structure as v2, but Phase 2 uses cvt_warp_fp16_to_fp4_adaptive_v2
+// (8 elements/thread, 2 threads cooperate per SF block via shuffle).
+// Lower register pressure (~42 regs) enables __launch_bounds__(512, 3) = 3 CTAs/SM.
+//
+// Grid: 2D (gridDim.x = rows capped, gridDim.y = column tiles).
+// Phase 1 uses linearized block index for amax reduction.
+// Phase 2 uses blockIdx.y to partition column work across tiles.
+
+template <BlockScaleQuantizationType quantization_type, class Type, int SF_VEC_SIZE, AdaptiveScaleRule Rule>
+__global__ void
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    __launch_bounds__(512, 3) fused_prologue_quantize_v3(
+#else
+fused_prologue_quantize_v3(
+#endif
+        int32_t numRows, int32_t numCols, int32_t numPaddedCols, Type const* in,
+        float quantRange, float eps,
+        uint32_t* out, uint32_t* SFout, QuantizationSFLayout layout,
+        float* blockMaxBuf, int* retirementCount, float* globalScaleOut, int* readyFlag)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+
+    static_assert(quantization_type == BlockScaleQuantizationType::FP16_TO_FP4,
+        "fused_prologue_quantize_v3 only supports FP16_TO_FP4");
+    static_assert(Rule != AdaptiveScaleRule::NONE,
+        "v3 only supports adaptive rules; use v1 for static_6");
+
+    asm volatile("griddepcontrol.wait;");
+
+    // ---- Phase 1: Amax reduction (linearized 2D block index) ----
+    int linearBlockIdx = blockIdx.x * gridDim.y + blockIdx.y;
+    int totalBlocks = gridDim.x * gridDim.y;
+
+    static constexpr int ElemsPerVec = 16 / sizeof(Type);
+    float threadMax = 0.f;
+    for (int rowIdx = linearBlockIdx; rowIdx < numRows; rowIdx += totalBlocks)
+    {
+        for (int vecIdx = threadIdx.x; vecIdx < numCols / ElemsPerVec; vecIdx += blockDim.x)
+        {
+            float4 vec = reinterpret_cast<float4 const*>(in + static_cast<int64_t>(rowIdx) * numCols)[vecIdx];
+            auto* elems = reinterpret_cast<Type const*>(&vec);
+            for (int e = 0; e < ElemsPerVec; ++e)
+            {
+                float val = fabsf(static_cast<float>(elems[e]));
+                threadMax = fmaxf(threadMax, val);
+            }
+        }
+    }
+    blockReduceMaxV2<float, 1>(&threadMax);
+    if (threadIdx.x == 0)
+    {
+        blockMaxBuf[linearBlockIdx] = threadMax;
+    }
+
+    __threadfence();
+
+    __shared__ bool isLastBlock;
+    if (threadIdx.x == 0)
+    {
+        int ticket = atomicAdd(retirementCount, 1);
+        isLastBlock = (ticket == totalBlocks - 1);
+    }
+    __syncthreads();
+
+    if (isLastBlock)
+    {
+        float maxVal = 0.f;
+        for (int i = threadIdx.x; i < totalBlocks; i += blockDim.x)
+        {
+            maxVal = cuda_max(maxVal, blockMaxBuf[i]);
+        }
+        blockReduceMaxV2<float, 1>(&maxVal);
+        if (threadIdx.x == 0)
+        {
+            float amax = fmaxf(maxVal, eps);
+            globalScaleOut[0] = amax;
+            globalScaleOut[1] = quantRange / amax;
+            __threadfence();
+            atomicExch(readyFlag, 1);
+        }
+    }
+
+    // ---- Grid-wide barrier: spin until global_scale is ready ----
+    if (threadIdx.x == 0)
+    {
+        if (!isLastBlock)
+        {
+            while (atomicCAS(readyFlag, 1, 1) != 1) { /* spin */ }
+        }
+    }
+    __syncthreads();
+
+    // ---- Phase 2: Quantization using 8 elts/thread adaptive_v2 ----
+    static constexpr int ELTS_PER_THREAD = CVT_ELTS_PER_THREAD;  // = 8
+    using PackedVecT = PackedVec<Type>;  // 16 bytes
+    static constexpr int CVT_NUM_THREADS_PER_SF = SF_VEC_SIZE / ELTS_PER_THREAD;
+    static_assert(sizeof(PackedVecT) == sizeof(Type) * ELTS_PER_THREAD, "Vec size mismatch");
+    static_assert(CVT_NUM_THREADS_PER_SF == 2 || CVT_NUM_THREADS_PER_SF == 4,
+        "v3 adaptive requires 2 or 4 threads per SF");
+
+    float const SFScaleVal = globalScaleOut[1];
+
+    bool isSfSwizzledLayout = layout == QuantizationSFLayout::SWIZZLED;
+    int numPaddedRowsForSf = isSfSwizzledLayout ? PadUpFn(numRows, 128) : numRows;
+    int numColsForSf = isSfSwizzledLayout ? PadUpFn(numPaddedCols, 4 * SF_VEC_SIZE) : numPaddedCols;
+
+    int numColThreads = numCols / ELTS_PER_THREAD;
+    int numPaddedColThreads = numPaddedCols / ELTS_PER_THREAD;
+    int numColThreadsForSf = numColsForSf / ELTS_PER_THREAD;
+
+    int colIdx = blockIdx.y * blockDim.x + threadIdx.x;
+
+    for (int rowIdx = blockIdx.x; rowIdx < numPaddedRowsForSf; rowIdx += gridDim.x)
+    {
+        if (colIdx >= numColThreadsForSf) continue;
+
+        std::optional<int> optionalBatchIdx = 0;
+        std::optional<int> optionalNumRows = numRows;
+
+        auto sf_out = cvt_quant_get_sf_out_offset<uint32_t, CVT_NUM_THREADS_PER_SF>(
+            optionalBatchIdx, rowIdx, colIdx, optionalNumRows, numPaddedCols / SF_VEC_SIZE, SFout, layout);
+
+        int64_t inOffset = static_cast<int64_t>(rowIdx) * numColThreads + colIdx;
+        int64_t outOffset = static_cast<int64_t>(rowIdx) * numPaddedColThreads + colIdx;
+
+        if (rowIdx < numRows && colIdx >= numColThreads && colIdx < numPaddedColThreads)
+        {
+            reinterpret_cast<uint32_t*>(out)[outOffset] = 0u;
+        }
+
+        if (rowIdx >= numRows || colIdx >= numColThreads)
+        {
+            if (sf_out != nullptr)
+            {
+                sf_out[0] = 0x00;
+            }
+        }
+        else
+        {
+            PackedVecT in_vec;
+            {
+                uint32_t* dst = reinterpret_cast<uint32_t*>(&in_vec);
+                char const* src = reinterpret_cast<char const*>(in) + inOffset * sizeof(PackedVecT);
+                asm volatile(
+                    "ld.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+                    : "=r"(dst[0]), "=r"(dst[1]), "=r"(dst[2]), "=r"(dst[3])
+                    : "l"(src)
+                );
+            }
+
+            reinterpret_cast<uint32_t*>(out)[outOffset]
+                = cvt_warp_fp16_to_fp4_adaptive_v2<Type, SF_VEC_SIZE, Rule>(in_vec, SFScaleVal, sf_out);
+        }
+    }
+    asm volatile("griddepcontrol.launch_dependents;");
+#endif
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
 
 __global__ void block_scale_interleave_kernel(
     int numbatches, int numRows, int numCols, uint8_t const* SFIn, uint8_t* SFOutput);

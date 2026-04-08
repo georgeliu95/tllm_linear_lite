@@ -421,7 +421,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
     double quantRange,
     double eps,
     int64_t testMaxActiveBlocks,
-    int64_t forceV2)
+    int64_t forceV2,
+    int64_t forceV3)
 {
     CHECK_TH_CUDA(self);
     CHECK_CONTIGUOUS(self);
@@ -475,9 +476,16 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
     // barrier/control buffers. Within a single stream, calls are serialized
     // by CUDA stream ordering, so reuse is safe.
     int numBlocksForM = isSfSwizzledLayout ? PadUpFn(m, 128) : static_cast<int>(m);
+    // v1/v2 grid: 1D
     int blockX = std::min(static_cast<int>(k / 16), 512);
     int numBlocksPerSM = std::max(1, 2048 / blockX);
-    int gridX = std::min(numBlocksForM, mMultiProcessorCount * numBlocksPerSM);
+    int gridX_v12 = std::min(numBlocksForM, mMultiProcessorCount * numBlocksPerSM);
+    // v3 grid: 2D (rows × column tiles), workspace needs gridX * gridY entries
+    int blockX_v3 = std::min(static_cast<int>(k / 8), 512);
+    int numColsForSf_v3 = isSfSwizzledLayout ? PadUpFn(static_cast<int>(k), 4 * static_cast<int>(sfVecSize)) : static_cast<int>(k);
+    int numColTiles_v3 = (numColsForSf_v3 / 8 + blockX_v3 - 1) / blockX_v3;
+    int gridX_v3 = std::min(numBlocksForM, mMultiProcessorCount * 3 / numColTiles_v3) * numColTiles_v3;
+    int gridX = std::max(gridX_v12, gridX_v3);
 
     struct FusedWorkspace {
         at::Tensor blockMaxBuf;
@@ -557,8 +565,22 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
         amaxScale.data_ptr<float>(), ws.readyFlag.data_ptr<int>(),                                 \
         stream, static_cast<int>(testMaxActiveBlocks))
 
-// Dispatch macro: tries v1 for static_6, then v2 for the given rule.
+// V3 fused launch (__launch_bounds__(512, 3), ~42 regs/thread, adaptive only).
+#define TRY_FUSED_V3_LAUNCH(T, RULE)                                                               \
+    fusedTaken = tensorrt_llm::kernels::invokeFusedPrologueQuantizationV3<                         \
+        T, 16, tensorrt_llm::kernels::AdaptiveScaleRule::RULE>(                                    \
+        m, k, reinterpret_cast<T const*>(self.data_ptr()),                                         \
+        static_cast<float>(quantRange), static_cast<float>(eps),                                   \
+        reinterpret_cast<int64_t*>(valueE2M1.data_ptr()),                                          \
+        reinterpret_cast<int32_t*>(scaleFP8SF.data_ptr()),                                         \
+        layout, mMultiProcessorCount,                                                              \
+        ws.blockMaxBuf.data_ptr<float>(), ws.retirementCount.data_ptr<int>(),                      \
+        amaxScale.data_ptr<float>(), ws.readyFlag.data_ptr<int>(),                                 \
+        stream, static_cast<int>(testMaxActiveBlocks))
+
+// Dispatch macro: tries v1 for static_6, v3 or v2 for adaptive rules.
 // forceV2 > 0 skips v1 and goes directly to v2 NONE (test isolation for AC-2).
+// forceV3 > 0 forces v3 for adaptive rules (benchmark/test isolation).
 #define FUSED_DISPATCH(T)                                                                          \
     do {                                                                                           \
         if (scaleRule == 0)                                                                        \
@@ -574,9 +596,18 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
                 TRY_FUSED_V2_LAUNCH(T, NONE);                                                     \
             }                                                                                      \
         }                                                                                          \
-        else if (scaleRule == 1) { TRY_FUSED_V2_LAUNCH(T, MSE); }                                 \
-        else if (scaleRule == 2) { TRY_FUSED_V2_LAUNCH(T, MAE); }                                 \
-        else if (scaleRule == 3) { TRY_FUSED_V2_LAUNCH(T, ABS_MAX); }                             \
+        else if (scaleRule == 1) {                                                                 \
+            if (forceV3 > 0) { TRY_FUSED_V3_LAUNCH(T, MSE); }                                    \
+            else { TRY_FUSED_V2_LAUNCH(T, MSE); }                                                 \
+        }                                                                                          \
+        else if (scaleRule == 2) {                                                                 \
+            if (forceV3 > 0) { TRY_FUSED_V3_LAUNCH(T, MAE); }                                    \
+            else { TRY_FUSED_V2_LAUNCH(T, MAE); }                                                 \
+        }                                                                                          \
+        else if (scaleRule == 3) {                                                                 \
+            if (forceV3 > 0) { TRY_FUSED_V3_LAUNCH(T, ABS_MAX); }                                \
+            else { TRY_FUSED_V2_LAUNCH(T, ABS_MAX); }                                             \
+        }                                                                                          \
     } while (0)
 
     if (self.scalar_type() == at::ScalarType::Half)
@@ -598,6 +629,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
 
 #undef TRY_FUSED_V1_LAUNCH
 #undef TRY_FUSED_V2_LAUNCH
+#undef TRY_FUSED_V3_LAUNCH
 #undef FUSED_DISPATCH
 
     } // end if (configEligible)
@@ -668,7 +700,7 @@ TORCH_LIBRARY_FRAGMENT(tllm_linear_lite, m)
         "fp4_quantize_fused(Tensor input, int sfVecSize, "
         "bool sfUseUE8M0=False, bool isSfSwizzledLayout=True, "
         "int scaleRule=0, float quantRange=2688.0, float eps=1e-12, "
-        "int testMaxActiveBlocks=0, int forceV2=0) -> (Tensor, Tensor, Tensor)");
+        "int testMaxActiveBlocks=0, int forceV2=0, int forceV3=0) -> (Tensor, Tensor, Tensor)");
 }
 
 TORCH_LIBRARY_IMPL(tllm_linear_lite, CUDA, m)
