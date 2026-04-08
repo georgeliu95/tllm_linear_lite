@@ -66,8 +66,10 @@ _TLLM_QUANT_RANGE = 6.0 * 448.0  # 2688
 _FOUROVERSIX_QUANT_RANGE = 6.0 * 256.0  # 1536
 
 # Fused path element threshold: below this, barrier overhead > L2 reuse benefit.
-# Measured breakeven on B200: ~30M elements (between 4096x6144=25M at 0.97x
-# and 6144x6144=38M at 1.17x).
+# Static (v1): breakeven ~30M on B200 (4096x6144=25M at 0.96x, 14400x6144 at 1.11x).
+# Adaptive (v2): near parity at all shapes (0.97-0.98x at 14400x6144), but
+# fused avoids .item() host sync in standalone fp4_quantize() calls.
+# Single threshold used for both; see cc_fuse_docs/benchmark_results_v2.txt.
 _FUSED_ELEM_THRESHOLD = 30 * 1024 * 1024
 
 
@@ -86,12 +88,10 @@ def resolve_quantize_path(
     - GPU must be SM100+ (fused kernel uses SM100-only PTX instructions)
 
     On SM100+, both static_6 and adaptive rules can use the fused path:
-    - static_6 uses fused v1 (__launch_bounds__(512,4)) or v2 as fallback
-    - adaptive uses fused v2 (__launch_bounds__(512,2), 64 regs/thread)
-
-    The C++ launcher also checks occupancy at runtime, which cannot be queried
-    from Python. In the rare case where occupancy is insufficient, the C++ op
-    falls back internally and still produces correct results.
+    - static_6 uses fused v1 (__launch_bounds__(512,4)); if v1 occupancy gate
+      fails, cascades to v2 NONE which is guaranteed to succeed on SM100+
+    - adaptive uses fused v2 (__launch_bounds__(512,2), 64 regs/thread),
+      guaranteed to succeed on SM100+ (no runtime fallback)
     """
     if global_scale is not None:
         return "split"

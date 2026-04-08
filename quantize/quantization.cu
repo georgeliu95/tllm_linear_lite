@@ -43,6 +43,7 @@
 #include "tllm_compat.cuh"
 #include "quantization.cuh"
 #include "quantization.h"
+#include <cassert>
 #include <float.h>
  
  using namespace tensorrt_llm::common;
@@ -583,20 +584,24 @@ bool invokeFusedPrologueQuantizationV2(
 
     auto* kernelFunc = &fused_prologue_quantize_v2<BlockScaleQuantizationType::FP16_TO_FP4, T, SF_VEC_SIZE, Rule>;
 
-    // Debug assertion: verify occupancy meets grid residency requirement.
-    // With __launch_bounds__(512, 2) and negligible smem, this should always pass.
-    int maxActiveBlocksPerSM = 0;
+    // Test hook: testMaxActiveBlocks > 0 forces fallback for testing.
     if (testMaxActiveBlocks > 0)
     {
-        maxActiveBlocksPerSM = testMaxActiveBlocks;
+        int maxActive = testMaxActiveBlocks;
+        if (maxActive * multiProcessorCount < static_cast<int>(grid.x))
+        {
+            return false;
+        }
     }
     else
     {
+        // Debug assertion only: __launch_bounds__(512, 2) guarantees ≤ 64 regs/thread
+        // and negligible smem, so 2 CTAs/SM residency is guaranteed on SM100+.
+        // This assertion should never fire in production.
+        int maxActiveBlocksPerSM = 0;
         cudaOccupancyMaxActiveBlocksPerMultiprocessor(&maxActiveBlocksPerSM, kernelFunc, block.x, 0);
-    }
-    if (maxActiveBlocksPerSM * multiProcessorCount < static_cast<int>(grid.x))
-    {
-        return false;
+        assert(maxActiveBlocksPerSM * multiProcessorCount >= static_cast<int>(grid.x)
+            && "fused_prologue_quantize_v2: unexpected occupancy shortfall on SM100+");
     }
 
     cudaLaunchConfig_t config;

@@ -410,6 +410,7 @@ at::Tensor calculate_global_amax(
 /// @param quantRange         2688.0 for NVFP4, 1536.0 for adaptive
 /// @param eps                Floor for amax (default 1e-12)
 /// @param testMaxActiveBlocks Debug: if > 0, override occupancy check (forces fallback when 1)
+/// @param forceV2            Debug: if > 0, skip v1 and use v2 directly for static_6 (test isolation)
 std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
     at::Tensor const& self,
     int64_t sfVecSize,
@@ -418,7 +419,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
     int64_t scaleRule,
     double quantRange,
     double eps,
-    int64_t testMaxActiveBlocks)
+    int64_t testMaxActiveBlocks,
+    int64_t forceV2)
 {
     CHECK_TH_CUDA(self);
     CHECK_CONTIGUOUS(self);
@@ -545,15 +547,19 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
         stream, static_cast<int>(testMaxActiveBlocks))
 
 // Dispatch macro: tries v1 for static_6, then v2 for the given rule.
+// forceV2 > 0 skips v1 and goes directly to v2 NONE (test isolation for AC-2).
 #define FUSED_DISPATCH(T)                                                                          \
     do {                                                                                           \
         if (scaleRule == 0)                                                                        \
         {                                                                                          \
-            /* Static_6: try v1 first (higher occupancy) */                                        \
-            TRY_FUSED_V1_LAUNCH(T);                                                               \
+            if (forceV2 == 0)                                                                      \
+            {                                                                                      \
+                /* Static_6: try v1 first (higher occupancy) */                                    \
+                TRY_FUSED_V1_LAUNCH(T);                                                           \
+            }                                                                                      \
             if (!fusedTaken)                                                                       \
             {                                                                                      \
-                /* V1 occupancy gate failed — fall back to v2 NONE (always succeeds on SM100+) */  \
+                /* V1 skipped or occupancy gate failed — use v2 NONE */                            \
                 TRY_FUSED_V2_LAUNCH(T, NONE);                                                     \
             }                                                                                      \
         }                                                                                          \
@@ -651,7 +657,7 @@ TORCH_LIBRARY_FRAGMENT(tllm_linear_lite, m)
         "fp4_quantize_fused(Tensor input, int sfVecSize, "
         "bool sfUseUE8M0=False, bool isSfSwizzledLayout=True, "
         "int scaleRule=0, float quantRange=2688.0, float eps=1e-12, "
-        "int testMaxActiveBlocks=0) -> (Tensor, Tensor, Tensor)");
+        "int testMaxActiveBlocks=0, int forceV2=0) -> (Tensor, Tensor, Tensor)");
 }
 
 TORCH_LIBRARY_IMPL(tllm_linear_lite, CUDA, m)
