@@ -469,23 +469,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
     cudaDeviceGetAttribute(&mMultiProcessorCount, cudaDevAttrMultiProcessorCount, self.get_device());
     auto stream = at::cuda::getCurrentCUDAStream(self.get_device()).stream();
 
-    // Fused launch serialization: the fused kernel relies on full-grid residency
-    // for its spin-wait barrier. Concurrent fused launches on different streams
-    // would compete for SM residency and can deadlock. We serialize fused launches
-    // per device using a CUDA event: the current stream waits on the previous
-    // fused launch's completion before launching, then records a new event.
-    struct FusedSerializer {
-        cudaEvent_t event = nullptr;
-        bool initialized = false;
-    };
-    thread_local std::unordered_map<int, FusedSerializer> serializer_cache;
-    auto& serializer = serializer_cache[self.get_device()];
-    if (!serializer.initialized)
-    {
-        TORCH_CHECK(cudaEventCreateWithFlags(&serializer.event, cudaEventDisableTiming) == cudaSuccess);
-        serializer.initialized = true;
-    }
-
     // Workspace: cached per (device, stream) to avoid repeated CUDA allocations.
     // Keying by stream prevents concurrent multi-stream races on the same
     // barrier/control buffers. Within a single stream, calls are serialized
@@ -537,8 +520,13 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
 
     if (configEligible)
     {
-    // Serialize: wait for any previous fused launch on this device to complete.
-    cudaStreamWaitEvent(stream, serializer.event, 0);
+    // Device-wide exclusion: the fused kernel's spin-wait barrier requires all
+    // grid CTAs to be resident simultaneously. Any concurrent device work (other
+    // streams, other threads) could reduce available SM residency and deadlock
+    // the barrier. cudaDeviceSynchronize() ensures the device is idle before
+    // launching the fused kernel. The cost is amortized by the large tensor
+    // requirement (_FUSED_ELEM_THRESHOLD >= 30M elements).
+    TORCH_CHECK(cudaDeviceSynchronize() == cudaSuccess);
 
 // V1 fused launch (static_6 only, __launch_bounds__(512, 4), higher occupancy).
 #define TRY_FUSED_V1_LAUNCH(T)                                                                     \
@@ -607,12 +595,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
 #undef TRY_FUSED_V1_LAUNCH
 #undef TRY_FUSED_V2_LAUNCH
 #undef FUSED_DISPATCH
-
-    // Record event after fused launch so the next fused call (on any stream) waits.
-    if (fusedTaken)
-    {
-        cudaEventRecord(serializer.event, stream);
-    }
 
     } // end if (configEligible)
 
