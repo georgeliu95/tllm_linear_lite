@@ -61,7 +61,9 @@
 // Uses a dynamic map (no hard device limit).
 
 struct FusedDeviceSlot {
-    std::atomic<int> locked{0};
+    // Refcount of in-flight fused kernels on the owning stream.
+    // 0 = free. >0 = locked by ownerStream.
+    std::atomic<int> refcount{0};
     std::atomic<uintptr_t> ownerStream{0};
 };
 
@@ -75,46 +77,55 @@ static FusedDeviceSlot& getDeviceSlot(int dev) {
     return *ptr;
 }
 
-// RAII guard: releases the per-device fused slot on scope exit (including exceptions).
+// RAII guard for the per-device fused slot.
+// Each fused launch increments the refcount; the async callback decrements it.
+// The slot is available to other streams only when refcount reaches 0.
+// Same-stream launches increment further (CUDA serializes them, so they can't
+// overlap). Each launch schedules its own callback to decrement.
 struct FusedSlotGuard {
     FusedDeviceSlot* slot = nullptr;
-    bool owns = false;
+    bool acquired = false;
 
     bool tryAcquire(int dev, cudaStream_t stream) {
         auto& s = getDeviceSlot(dev);
         uintptr_t streamVal = reinterpret_cast<uintptr_t>(stream);
 
-        // Same-stream reuse: if this stream already owns the slot, allow it.
-        // CUDA serializes work within a stream so overlapping launches can't happen.
-        if (s.locked.load(std::memory_order_acquire) == 1 &&
-            s.ownerStream.load(std::memory_order_acquire) == streamVal) {
-            slot = &s;
-            owns = false;  // don't release — the existing callback will handle it
-            return true;
+        int cur = s.refcount.load(std::memory_order_acquire);
+        if (cur > 0) {
+            // Slot is held. Allow same-stream reuse only.
+            if (s.ownerStream.load(std::memory_order_acquire) == streamVal) {
+                s.refcount.fetch_add(1, std::memory_order_acq_rel);
+                slot = &s;
+                acquired = true;
+                return true;
+            }
+            return false;  // different stream holds it
         }
 
-        // Try to acquire the slot.
+        // Try to acquire from free state (refcount 0 → 1).
         int expected = 0;
-        if (s.locked.compare_exchange_strong(expected, 1)) {
+        if (s.refcount.compare_exchange_strong(expected, 1)) {
             s.ownerStream.store(streamVal, std::memory_order_release);
             slot = &s;
-            owns = true;
+            acquired = true;
             return true;
         }
         return false;
     }
 
     void scheduleRelease(cudaStream_t stream) {
-        if (owns && slot) {
+        if (acquired && slot) {
             cudaLaunchHostFunc(stream, &releaseCallback, slot);
-            owns = false;
+            acquired = false;  // callback will decrement
         }
     }
 
     ~FusedSlotGuard() {
-        if (owns && slot) {
-            slot->ownerStream.store(0, std::memory_order_release);
-            slot->locked.store(0, std::memory_order_release);
+        // Exception/early-return path: decrement immediately.
+        if (acquired && slot) {
+            if (slot->refcount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                slot->ownerStream.store(0, std::memory_order_release);
+            }
         }
     }
 
@@ -125,8 +136,10 @@ struct FusedSlotGuard {
 private:
     static void CUDART_CB releaseCallback(void* userData) {
         auto* s = static_cast<FusedDeviceSlot*>(userData);
-        s->ownerStream.store(0, std::memory_order_release);
-        s->locked.store(0, std::memory_order_release);
+        if (s->refcount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            // Last callback: clear owner so other streams can acquire.
+            s->ownerStream.store(0, std::memory_order_release);
+        }
     }
 };
 
