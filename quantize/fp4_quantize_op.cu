@@ -520,13 +520,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
 
     if (configEligible)
     {
-    // Device-wide exclusion: the fused kernel's spin-wait barrier requires all
-    // grid CTAs to be resident simultaneously. Any concurrent device work (other
-    // streams, other threads) could reduce available SM residency and deadlock
-    // the barrier. cudaDeviceSynchronize() ensures the device is idle before
-    // launching the fused kernel. The cost is amortized by the large tensor
-    // requirement (_FUSED_ELEM_THRESHOLD >= 30M elements).
-    TORCH_CHECK(cudaDeviceSynchronize() == cudaSuccess);
 
 // V1 fused launch (static_6 only, __launch_bounds__(512, 4), higher occupancy).
 #define TRY_FUSED_V1_LAUNCH(T)                                                                     \

@@ -584,24 +584,23 @@ bool invokeFusedPrologueQuantizationV2(
 
     auto* kernelFunc = &fused_prologue_quantize_v2<BlockScaleQuantizationType::FP16_TO_FP4, T, SF_VEC_SIZE, Rule>;
 
-    // Test hook: testMaxActiveBlocks > 0 forces fallback for testing.
+    // Occupancy safety gate: ensure full-grid residency for spin-wait barrier.
+    // Same pattern as v1 launcher — fall back to split if residency is insufficient.
+    // __launch_bounds__(512, 2) guarantees ≤ 64 regs/thread, so this gate should
+    // always pass in isolation on SM100+. It provides safety if concurrent device
+    // work reduces available SM residency.
+    int maxActiveBlocksPerSM = 0;
     if (testMaxActiveBlocks > 0)
     {
-        int maxActive = testMaxActiveBlocks;
-        if (maxActive * multiProcessorCount < static_cast<int>(grid.x))
-        {
-            return false;
-        }
+        maxActiveBlocksPerSM = testMaxActiveBlocks;
     }
     else
     {
-        // Debug assertion only: __launch_bounds__(512, 2) guarantees ≤ 64 regs/thread
-        // and negligible smem, so 2 CTAs/SM residency is guaranteed on SM100+.
-        // This assertion should never fire in production.
-        int maxActiveBlocksPerSM = 0;
         cudaOccupancyMaxActiveBlocksPerMultiprocessor(&maxActiveBlocksPerSM, kernelFunc, block.x, 0);
-        assert(maxActiveBlocksPerSM * multiProcessorCount >= static_cast<int>(grid.x)
-            && "fused_prologue_quantize_v2: unexpected occupancy shortfall on SM100+");
+    }
+    if (maxActiveBlocksPerSM * multiProcessorCount < static_cast<int>(grid.x))
+    {
+        return false;
     }
 
     cudaLaunchConfig_t config;

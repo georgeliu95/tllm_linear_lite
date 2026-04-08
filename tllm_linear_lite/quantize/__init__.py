@@ -91,13 +91,16 @@ def resolve_quantize_path(
 
     On SM100+, both static_6 and adaptive rules can use the fused path:
     - static_6 uses fused v1 (__launch_bounds__(512,4)); if v1 occupancy gate
-      fails, cascades to v2 NONE which is guaranteed to succeed on SM100+
-    - adaptive uses fused v2 (__launch_bounds__(512,2), 64 regs/thread),
-      guaranteed to succeed on SM100+ (no runtime fallback)
+      fails, cascades to v2 NONE
+    - adaptive uses fused v2 (__launch_bounds__(512,2), 64 regs/thread)
+    Both v1 and v2 have runtime occupancy gates that fall back to split if
+    full-grid residency cannot be guaranteed.
     """
     if global_scale is not None:
         return "split"
     if scale_rule not in _SCALE_RULE_MAP:
+        return "split"
+    if x.dtype not in (torch.float16, torch.bfloat16):
         return "split"
     if x.numel() < _FUSED_ELEM_THRESHOLD:
         return "split"
