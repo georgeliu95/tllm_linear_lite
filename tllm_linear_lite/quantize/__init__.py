@@ -81,15 +81,21 @@ def resolve_quantize_path(
 
     Mirrors the full eligibility logic used by the C++ launcher:
     - global_scale must be None (auto-compute)
-    - scale_rule must be 'static_6' (adaptive not fused)
+    - scale_rule must be in _SCALE_RULE_MAP (static_6, mse, mae, abs_max)
     - Tensor must have >= _FUSED_ELEM_THRESHOLD elements (barrier overhead)
     - GPU must be SM100+ (fused kernel uses SM100-only PTX instructions)
+
+    On SM100+, both static_6 and adaptive rules can use the fused path:
+    - static_6 uses fused v1 (__launch_bounds__(512,4)) or v2 as fallback
+    - adaptive uses fused v2 (__launch_bounds__(512,2), 64 regs/thread)
 
     The C++ launcher also checks occupancy at runtime, which cannot be queried
     from Python. In the rare case where occupancy is insufficient, the C++ op
     falls back internally and still produces correct results.
     """
-    if global_scale is not None or scale_rule != "static_6":
+    if global_scale is not None:
+        return "split"
+    if scale_rule not in _SCALE_RULE_MAP:
         return "split"
     if x.numel() < _FUSED_ELEM_THRESHOLD:
         return "split"
@@ -141,7 +147,7 @@ def fp4_quantize(
 
         if resolve_quantize_path(x, global_scale=global_scale, scale_rule=scale_rule) == "fused":
             packed, sf, _amax_scale = torch.ops.tllm_linear_lite.fp4_quantize_fused(
-                x, 16, False, swizzled, 0, quant_range, 1e-12, 0,
+                x, 16, False, swizzled, scale_rule_int, quant_range, 1e-12, 0,
             )
             return (packed, sf)
 
@@ -195,26 +201,30 @@ def fp4_quantize_with_amax(
     FP4 quantize with fused amax computation.
 
     Returns (packed_fp4, scale_factors, amax, global_scale).
-    Uses a single fused CUDA kernel when possible, falling back to
-    separate prologue + quantize otherwise.
+    Uses a single fused CUDA kernel: v1 for static_6, v2 for adaptive rules.
 
     Args:
         x: Input tensor (2D, bfloat16 or float16, CUDA).
-        scale_rule: Block scale selection rule (currently only "static_6").
+        scale_rule: Block scale selection rule. Supports "static_6", "mse",
+            "mae", "abs_max". Adaptive rules use fused v2 kernel.
         swizzled: Scale factor layout.
 
     Returns:
         Tuple of (packed_fp4, scale_factors, amax, global_scale).
         amax and global_scale are scalar float32 CUDA tensors (no sync).
     """
-    if scale_rule != "static_6":
+    scale_rule_int = _SCALE_RULE_MAP.get(scale_rule)
+    if scale_rule_int is None:
         raise ValueError(
-            f"fp4_quantize_with_amax currently only supports scale_rule='static_6', "
-            f"got {scale_rule!r}. Use fp4_quantize() for adaptive rules."
+            f"Unknown scale_rule: {scale_rule!r}. "
+            f"Choose from {list(_SCALE_RULE_MAP.keys())}."
         )
 
+    is_adaptive = scale_rule_int != 0
+    quant_range = _FOUROVERSIX_QUANT_RANGE if is_adaptive else _TLLM_QUANT_RANGE
+
     packed, sf, amax_scale = torch.ops.tllm_linear_lite.fp4_quantize_fused(
-        x, 16, False, swizzled, 0, _TLLM_QUANT_RANGE, 1e-12, 0,
+        x, 16, False, swizzled, scale_rule_int, quant_range, 1e-12, 0,
     )
     return (packed, sf, amax_scale[0], amax_scale[1])
 
@@ -222,6 +232,7 @@ def fp4_quantize_with_amax(
 def query_actual_route(
     x: torch.Tensor,
     *,
+    scale_rule: str = "static_6",
     test_max_active_blocks: int = 0,
 ) -> str:
     """Query the actual C++ fused-vs-fallback route by calling fp4_quantize_fused.
@@ -232,8 +243,11 @@ def query_actual_route(
     Unlike resolve_quantize_path (a Python-side heuristic), this reflects
     the actual C++ occupancy gate and SM version check.
     """
+    scale_rule_int = _SCALE_RULE_MAP.get(scale_rule, 0)
+    is_adaptive = scale_rule_int != 0
+    quant_range = _FOUROVERSIX_QUANT_RANGE if is_adaptive else _TLLM_QUANT_RANGE
     _packed, _sf, amax_scale = torch.ops.tllm_linear_lite.fp4_quantize_fused(
-        x, 16, False, True, 0, _TLLM_QUANT_RANGE, 1e-12, test_max_active_blocks,
+        x, 16, False, True, scale_rule_int, quant_range, 1e-12, test_max_active_blocks,
     )
     return "fused" if amax_scale[2].item() > 0.5 else "fallback"
 

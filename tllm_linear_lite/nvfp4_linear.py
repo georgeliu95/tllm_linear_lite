@@ -373,16 +373,15 @@ class NVFP4DynamicLinear(nn.Module):
         if self.quant_backend == "tllm":
             props = torch.cuda.get_device_properties(x.device)
             is_sm100_plus = props.major >= 10
-            if (self.scale_rule == "static_6" and is_sm100_plus
-                    and x.numel() >= _FUSED_ELEM_THRESHOLD):
+            if (is_sm100_plus and x.numel() >= _FUSED_ELEM_THRESHOLD):
                 # Fused path: single kernel computes amax + quantize.
-                # Measured win for shapes >= 30M elements on B200.
+                # static_6 uses fused v1 (512,4); adaptive uses fused v2 (512,2).
                 act_fp4, act_sf, act_amax, _gs = fp4_quantize_with_amax(
                     x, scale_rule=self.scale_rule, swizzled=True,
                 )
             else:
                 # Split path: triton_amax/cuda_prologue + fp4_quantize.
-                # Faster for smaller shapes and non-static_6 rules.
+                # Faster for smaller shapes or pre-SM100 hardware.
                 if x.numel() >= _TRITON_AMAX_THRESHOLD:
                     act_amax = triton_amax(x).float().clamp_min(_EPS)
                     act_gs = self.quant_range / act_amax

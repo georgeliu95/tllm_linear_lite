@@ -426,9 +426,11 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
     // Ensure CUDA context is on the input tensor's device (multi-GPU safety).
     at::cuda::CUDAGuard device_guard(self.device());
 
-    // Eligibility check: if the fused kernel can't handle this config,
-    // fall back to the split path (separate amax + quantize) rather than erroring.
-    bool configEligible = (sfVecSize == 16) && (!sfUseUE8M0) && (scaleRule == 0);
+    // Eligibility check: fused path requires NVFP4 config (sfVecSize=16, no UE8M0).
+    // Both static_6 (scaleRule=0) and adaptive rules (1-3) are eligible for fused.
+    TORCH_CHECK(scaleRule >= 0 && scaleRule <= 3,
+        "Invalid scaleRule: ", scaleRule, ". Must be 0 (static_6), 1 (MSE), 2 (MAE), or 3 (ABS_MAX).");
+    bool configEligible = (sfVecSize == 16) && (!sfUseUE8M0);
 
     auto const& inputShape = self.sizes();
     auto const rank = inputShape.size();
@@ -517,25 +519,57 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
     if (configEligible)
     {
 
-#define TRY_FUSED_LAUNCH(T)                                                                        \
+// V1 fused launch (static_6 only, __launch_bounds__(512, 4), higher occupancy).
+#define TRY_FUSED_V1_LAUNCH(T)                                                                     \
     fusedTaken = tensorrt_llm::kernels::invokeFusedPrologueQuantization<T, 16>(                    \
         m, k, reinterpret_cast<T const*>(self.data_ptr()),                                         \
         static_cast<float>(quantRange), static_cast<float>(eps),                                   \
         reinterpret_cast<int64_t*>(valueE2M1.data_ptr()),                                          \
         reinterpret_cast<int32_t*>(scaleFP8SF.data_ptr()),                                         \
         sfUseUE8M0, layout, mMultiProcessorCount,                                                  \
-        ws.blockMaxBuf.data_ptr<float>(), ws.retirementCount.data_ptr<int>(),                        \
+        ws.blockMaxBuf.data_ptr<float>(), ws.retirementCount.data_ptr<int>(),                      \
         amaxScale.data_ptr<float>(), ws.readyFlag.data_ptr<int>(),                                 \
         stream, static_cast<int>(testMaxActiveBlocks))
 
+// V2 fused launch (__launch_bounds__(512, 2), 64 regs/thread, adaptive-capable).
+#define TRY_FUSED_V2_LAUNCH(T, RULE)                                                               \
+    fusedTaken = tensorrt_llm::kernels::invokeFusedPrologueQuantizationV2<                         \
+        T, 16, tensorrt_llm::kernels::AdaptiveScaleRule::RULE>(                                    \
+        m, k, reinterpret_cast<T const*>(self.data_ptr()),                                         \
+        static_cast<float>(quantRange), static_cast<float>(eps),                                   \
+        reinterpret_cast<int64_t*>(valueE2M1.data_ptr()),                                          \
+        reinterpret_cast<int32_t*>(scaleFP8SF.data_ptr()),                                         \
+        layout, mMultiProcessorCount,                                                              \
+        ws.blockMaxBuf.data_ptr<float>(), ws.retirementCount.data_ptr<int>(),                      \
+        amaxScale.data_ptr<float>(), ws.readyFlag.data_ptr<int>(),                                 \
+        stream, static_cast<int>(testMaxActiveBlocks))
+
+// Dispatch macro: tries v1 for static_6, then v2 for the given rule.
+#define FUSED_DISPATCH(T)                                                                          \
+    do {                                                                                           \
+        if (scaleRule == 0)                                                                        \
+        {                                                                                          \
+            /* Static_6: try v1 first (higher occupancy) */                                        \
+            TRY_FUSED_V1_LAUNCH(T);                                                               \
+            if (!fusedTaken)                                                                       \
+            {                                                                                      \
+                /* V1 occupancy gate failed — fall back to v2 NONE (always succeeds on SM100+) */  \
+                TRY_FUSED_V2_LAUNCH(T, NONE);                                                     \
+            }                                                                                      \
+        }                                                                                          \
+        else if (scaleRule == 1) { TRY_FUSED_V2_LAUNCH(T, MSE); }                                 \
+        else if (scaleRule == 2) { TRY_FUSED_V2_LAUNCH(T, MAE); }                                 \
+        else if (scaleRule == 3) { TRY_FUSED_V2_LAUNCH(T, ABS_MAX); }                             \
+    } while (0)
+
     if (self.scalar_type() == at::ScalarType::Half)
     {
-        TRY_FUSED_LAUNCH(half);
+        FUSED_DISPATCH(half);
     }
     else if (self.scalar_type() == at::ScalarType::BFloat16)
     {
 #ifdef ENABLE_BF16
-        TRY_FUSED_LAUNCH(__nv_bfloat16);
+        FUSED_DISPATCH(__nv_bfloat16);
 #else
         TORCH_CHECK(false, "BFloat16 support not enabled at build time.");
 #endif
@@ -545,7 +579,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
         TORCH_CHECK(false, "fp4_quantize_fused only supports fp16/bf16 input.");
     }
 
-#undef TRY_FUSED_LAUNCH
+#undef TRY_FUSED_V1_LAUNCH
+#undef TRY_FUSED_V2_LAUNCH
+#undef FUSED_DISPATCH
 
     } // end if (configEligible)
 
