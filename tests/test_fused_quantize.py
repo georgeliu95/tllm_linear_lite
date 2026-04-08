@@ -680,8 +680,13 @@ def test_small_tensor_routes_split_adaptive(rule):
 
 
 @pytest.mark.parametrize("rule", ADAPTIVE_RULES)
-def test_nvfp4_dynamic_linear_adaptive_fused(rule):
-    """AC-6: NVFP4DynamicLinear uses fused path for adaptive when eligible."""
+def test_nvfp4_dynamic_linear_adaptive_split(rule):
+    """AC-6: NVFP4DynamicLinear uses split path for adaptive rules.
+
+    Adaptive rules stay on split (triton_amax + fp4_quantize) in the linear module
+    because split is faster (0.90-0.98x fused per benchmarks). The standalone
+    fp4_quantize() API still routes adaptive to fused when above threshold.
+    """
     from tllm_linear_lite.nvfp4_linear import NVFP4DynamicLinear
 
     k = 6144
@@ -692,11 +697,13 @@ def test_nvfp4_dynamic_linear_adaptive_fused(rule):
     assert act_fp4.shape[0] == 14400
     assert act_amax.item() > 0
 
-    # Verify output matches fused direct call.
-    p_fused, sf_fused, amax_fused, _ = fp4_quantize_with_amax(
-        x, scale_rule=rule, swizzled=True)
-    assert torch.equal(act_fp4, p_fused), f"NVFP4DynamicLinear should use fused for {rule}"
-    assert torch.equal(act_sf, sf_fused), f"SF mismatch for {rule}"
+    # Verify output matches split path (not fused).
+    from tllm_linear_lite.quantize import _SCALE_RULE_MAP, _FOUROVERSIX_QUANT_RANGE
+    qr = _FOUROVERSIX_QUANT_RANGE
+    amax_ref, gs_ref = cuda_prologue(x, quant_range=qr)
+    p_ref, sf_ref = fp4_quantize(x, global_scale=gs_ref.unsqueeze(0), scale_rule=rule)
+    assert torch.equal(act_fp4, p_ref), f"NVFP4DynamicLinear adaptive should use split for {rule}"
+    assert torch.equal(act_sf, sf_ref), f"SF mismatch for {rule}"
 
 
 @pytest.mark.parametrize("rule", ADAPTIVE_RULES)
