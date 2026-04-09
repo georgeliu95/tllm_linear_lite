@@ -507,7 +507,7 @@ bool invokeFusedPrologueQuantization(
     int64_t* output, int32_t* SFOutput,
     bool useUE8M0, QuantizationSFLayout layout,
     int multiProcessorCount,
-    float* blockMaxBuf, int* retirementCount, float* globalScaleOut, int* readyFlag,
+    float* blockMaxBuf, int* retirementCount, float* globalScaleOut,
     cudaStream_t stream,
     int testMaxActiveBlocks)
 {
@@ -557,7 +557,7 @@ bool invokeFusedPrologueQuantization(
         m, n, n, input,
         quantRange, eps,
         reinterpret_cast<uint32_t*>(output), reinterpret_cast<uint32_t*>(SFOutput), layout,
-        blockMaxBuf, retirementCount, globalScaleOut, readyFlag));
+        blockMaxBuf, retirementCount, globalScaleOut));
 
     return true;
 }
@@ -569,7 +569,7 @@ template bool invokeFusedPrologueQuantization<half, 16>(
     int64_t* output, int32_t* SFOutput,
     bool useUE8M0, QuantizationSFLayout layout,
     int multiProcessorCount,
-    float* blockMaxBuf, int* retirementCount, float* globalScaleOut, int* readyFlag,
+    float* blockMaxBuf, int* retirementCount, float* globalScaleOut,
     cudaStream_t stream, int testMaxActiveBlocks);
 #ifdef ENABLE_BF16
 template bool invokeFusedPrologueQuantization<__nv_bfloat16, 16>(
@@ -578,7 +578,7 @@ template bool invokeFusedPrologueQuantization<__nv_bfloat16, 16>(
     int64_t* output, int32_t* SFOutput,
     bool useUE8M0, QuantizationSFLayout layout,
     int multiProcessorCount,
-    float* blockMaxBuf, int* retirementCount, float* globalScaleOut, int* readyFlag,
+    float* blockMaxBuf, int* retirementCount, float* globalScaleOut,
     cudaStream_t stream, int testMaxActiveBlocks);
 #endif
 
@@ -596,7 +596,7 @@ bool invokeFusedPrologueQuantizationV2(
     int64_t* output, int32_t* SFOutput,
     QuantizationSFLayout layout,
     int multiProcessorCount,
-    float* blockMaxBuf, int* retirementCount, float* globalScaleOut, int* readyFlag,
+    float* blockMaxBuf, int* retirementCount, float* globalScaleOut,
     cudaStream_t stream,
     int testMaxActiveBlocks)
 {
@@ -713,7 +713,7 @@ bool invokeFusedPrologueQuantizationV2(
         m, n, n, input,
         quantRange, eps,
         reinterpret_cast<uint32_t*>(output), reinterpret_cast<uint32_t*>(SFOutput), layout,
-        blockMaxBuf, retirementCount, globalScaleOut, readyFlag));
+        blockMaxBuf, retirementCount, globalScaleOut));
 
     return true;
 }
@@ -726,7 +726,7 @@ bool invokeFusedPrologueQuantizationV2(
         int64_t* output, int32_t* SFOutput, \
         QuantizationSFLayout layout, \
         int multiProcessorCount, \
-        float* blockMaxBuf, int* retirementCount, float* globalScaleOut, int* readyFlag, \
+        float* blockMaxBuf, int* retirementCount, float* globalScaleOut, \
         cudaStream_t stream, int testMaxActiveBlocks);
 
 INSTANTIATE_FUSED_V2(half, NONE)

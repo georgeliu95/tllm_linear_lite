@@ -1508,11 +1508,14 @@ opt_quantize_with_block_size_adaptive_v2(
 // Phase 1: Grid-stride amax reduction with last-block atomic ticket pattern.
 // Phase 2: Re-load input (expected L2-cached) and quantize using computed global_scale.
 //
-// Workspace (host-zeroed via cudaMemsetAsync before launch):
+// Self-resetting barrier: retirementCount is reset to 0 by the last block after
+// computing the global amax, doubling as both the barrier signal and preparation
+// for the next launch. No per-launch cudaMemsetAsync needed.
+//
+// Workspace:
 //   blockMaxBuf[gridDim.x]  — per-CTA partial amax
-//   retirementCount[1]      — atomic ticket counter
-//   readyFlag[1]            — barrier signal
-//   globalScaleOut[2]       — [amax, quantRange/amax]
+//   retirementCount[1]      — atomic ticket counter (must be 0 on first call, self-resets)
+//   globalScaleOut[3]       — [amax, quantRange/amax, route_flag]
 
 template <BlockScaleQuantizationType quantization_type, class Type, int SF_VEC_SIZE, bool UE8M0_SF>
 __global__ void
@@ -1524,7 +1527,7 @@ fused_prologue_quantize_v1(
         int32_t numRows, int32_t numCols, int32_t numPaddedCols, Type const* in,
         float quantRange, float eps,
         uint32_t* out, uint32_t* SFout, QuantizationSFLayout layout,
-        float* blockMaxBuf, int* retirementCount, float* globalScaleOut, int* readyFlag)
+        float* blockMaxBuf, int* retirementCount, float* globalScaleOut)
 {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
 
@@ -1585,19 +1588,30 @@ fused_prologue_quantize_v1(
             float amax = fmaxf(maxVal, eps);
             globalScaleOut[0] = amax;
             globalScaleOut[1] = quantRange / amax;
+            globalScaleOut[2] = 1.0f;  // route_flag: fused path taken
             __threadfence();
-            atomicExch(readyFlag, 1);
+            // Self-resetting barrier: reset retirementCount to 0 as the signal
+            // AND preparation for the next launch. See fused_phase1_amax_barrier
+            // for the full safety argument.
+            *retirementCount = 0;
         }
     }
 
-    // ---- Grid-wide barrier: spin until global_scale is ready ----
+    // ---- Grid-wide barrier: spin until retirementCount is reset to 0 ----
     if (threadIdx.x == 0)
     {
         if (!isLastBlock)
         {
-            while (atomicCAS(readyFlag, 1, 1) != 1) { /* spin */ }
+            volatile int* rc = reinterpret_cast<volatile int*>(retirementCount);
+            while (*rc != 0)
+            {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+                __nanosleep(32);
+#endif
+            }
         }
     }
+    __threadfence();
     __syncthreads();
 
     // ---- Phase 2: Quantization (same as opt_quantize_with_block_size_v1) ----
@@ -1671,7 +1685,7 @@ template <class Type>
 __device__ __noinline__ void fused_phase1_amax_barrier(
     int32_t numRows, int32_t numCols, Type const* in,
     float quantRange, float eps,
-    float* blockMaxBuf, int* retirementCount, float* globalScaleOut, int* readyFlag)
+    float* blockMaxBuf, int* retirementCount, float* globalScaleOut)
 {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
     static constexpr int ElemsPerVec = 16 / sizeof(Type);
@@ -1718,20 +1732,26 @@ __device__ __noinline__ void fused_phase1_amax_barrier(
             float amax = fmaxf(maxVal, eps);
             globalScaleOut[0] = amax;
             globalScaleOut[1] = quantRange / amax;
+            globalScaleOut[2] = 1.0f;  // route_flag: fused path taken
             __threadfence();
-            atomicExch(readyFlag, 1);
+            // Reset retirementCount to 0 as the barrier signal AND self-reset
+            // for the next launch. All blocks have already done their atomicAdd,
+            // so no block will read a stale ticket. Non-last blocks spin on
+            // retirementCount != 0 below; this store releases them.
+            // Safe with PDL: this reset happens in Phase 1, long before any
+            // block exits the kernel, so no next-launch block can race.
+            *retirementCount = 0;
         }
     }
 
-    // Grid-wide barrier: spin until global_scale is ready.
-    // Use volatile load + nanosleep backoff instead of atomicCAS to reduce
-    // global memory traffic and L2 contention while waiting.
+    // Grid-wide barrier: spin until retirementCount is reset to 0 by the last
+    // block (which has finished the amax reduction and published globalScaleOut).
     if (threadIdx.x == 0)
     {
         if (!isLastBlock)
         {
-            volatile int* flag = readyFlag;
-            while (*flag != 1)
+            volatile int* rc = reinterpret_cast<volatile int*>(retirementCount);
+            while (*rc != 0)
             {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
                 __nanosleep(32);
@@ -1835,7 +1855,7 @@ fused_prologue_quantize_v2(
         int32_t numRows, int32_t numCols, int32_t numPaddedCols, Type const* in,
         float quantRange, float eps,
         uint32_t* out, uint32_t* SFout, QuantizationSFLayout layout,
-        float* blockMaxBuf, int* retirementCount, float* globalScaleOut, int* readyFlag)
+        float* blockMaxBuf, int* retirementCount, float* globalScaleOut)
 {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
 
@@ -1846,7 +1866,7 @@ fused_prologue_quantize_v2(
 
     // Phase 1: __noinline__ call — registers released on return.
     fused_phase1_amax_barrier<Type>(numRows, numCols, in,
-        quantRange, eps, blockMaxBuf, retirementCount, globalScaleOut, readyFlag);
+        quantRange, eps, blockMaxBuf, retirementCount, globalScaleOut);
 
     // Phase 2: __noinline__ call — params reloaded from constant memory, no cross-call spill.
     fused_phase2_quantize<quantization_type, Type, SF_VEC_SIZE, Rule>(

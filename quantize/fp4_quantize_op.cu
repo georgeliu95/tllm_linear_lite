@@ -490,8 +490,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
 
     struct FusedWorkspace {
         at::Tensor blockMaxBuf;
-        at::Tensor retirementCount;
-        at::Tensor readyFlag;
+        at::Tensor retirementCount;  // self-resetting: last block resets to 0 in barrier
         int capacity = 0;
     };
     // Key: (device_index, stream_raw_ptr). Using a struct avoids bit-aliasing
@@ -527,14 +526,11 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
     {
         auto opts = at::TensorOptions().device(self.device()).dtype(torch::kFloat32);
         ws.blockMaxBuf = at::empty({gridX}, opts);
-        ws.retirementCount = at::empty({1}, opts.dtype(torch::kInt32));
-        ws.readyFlag = at::empty({1}, opts.dtype(torch::kInt32));
+        // Zero-init on first allocation only; the kernel self-resets retirementCount
+        // to 0 in the last-block barrier path, so no per-launch memset is needed.
+        ws.retirementCount = at::zeros({1}, opts.dtype(torch::kInt32));
         ws.capacity = gridX;
     }
-
-    // Zero control state each launch (2 small cudaMemsetAsync, ~0.5us each).
-    TORCH_CHECK(cudaMemsetAsync(ws.retirementCount.data_ptr<int>(), 0, sizeof(int), stream) == cudaSuccess);
-    TORCH_CHECK(cudaMemsetAsync(ws.readyFlag.data_ptr<int>(), 0, sizeof(int), stream) == cudaSuccess);
 
     bool fusedTaken = false;
 
@@ -550,7 +546,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
         reinterpret_cast<int32_t*>(scaleFP8SF.data_ptr()),                                         \
         sfUseUE8M0, layout, mMultiProcessorCount,                                                  \
         ws.blockMaxBuf.data_ptr<float>(), ws.retirementCount.data_ptr<int>(),                      \
-        amaxScale.data_ptr<float>(), ws.readyFlag.data_ptr<int>(),                                 \
+        amaxScale.data_ptr<float>(),                                                               \
         stream, static_cast<int>(testMaxActiveBlocks))
 
 // V2 fused launch (__launch_bounds__(512, 3), ~43 regs/thread budget, adaptive-capable).
@@ -563,7 +559,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
         reinterpret_cast<int32_t*>(scaleFP8SF.data_ptr()),                                         \
         layout, mMultiProcessorCount,                                                              \
         ws.blockMaxBuf.data_ptr<float>(), ws.retirementCount.data_ptr<int>(),                      \
-        amaxScale.data_ptr<float>(), ws.readyFlag.data_ptr<int>(),                                 \
+        amaxScale.data_ptr<float>(),                                                               \
         stream, static_cast<int>(testMaxActiveBlocks))
 
 // Dispatch macro: tries v1 for static_6, v2 for adaptive rules.
@@ -626,11 +622,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
         {
             auto opts = at::TensorOptions().device(self.device()).dtype(torch::kFloat32);
             ws.blockMaxBuf = at::empty({fallbackGridX}, opts);
-            ws.retirementCount = at::empty({1}, opts.dtype(torch::kInt32));
-            ws.readyFlag = at::empty({1}, opts.dtype(torch::kInt32));
+            // Zero-init on first allocation; computeGlobalAmaxKernel self-resets.
+            ws.retirementCount = at::zeros({1}, opts.dtype(torch::kInt32));
             ws.capacity = fallbackGridX;
         }
-        TORCH_CHECK(cudaMemsetAsync(ws.retirementCount.data_ptr<int>(), 0, sizeof(int), stream) == cudaSuccess);
 
         if (self.scalar_type() == at::ScalarType::Half)
         {
@@ -663,8 +658,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
         return {packedFallback, sfFallback, amaxScale};
     }
 
-    // Signal that fused path was taken.
-    amaxScale[2] = 1.0f;
+    // route_flag (amaxScale[2]) is written by the fused kernel itself (1.0f).
     return {valueE2M1, scaleFP8SF, amaxScale};
 }
 
