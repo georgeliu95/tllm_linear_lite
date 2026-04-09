@@ -463,7 +463,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
 
     // Output: [amax, global_scale, route_flag]
     // route_flag: 1.0 = fused path taken, 0.0 = fallback to split
-    at::Tensor amaxScale = at::zeros({3}, self.options().dtype(torch::kFloat32));
+    // Use at::empty to avoid a GPU fill kernel launch; all 3 values are written
+    // by the fused kernel or host-side before return.
+    at::Tensor amaxScale = at::empty({3}, self.options().dtype(torch::kFloat32));
 
     // Per-device SM count (not a single thread_local scalar).
     int mMultiProcessorCount = 0;
@@ -530,7 +532,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
         ws.capacity = gridX;
     }
 
-    // Zero control state on the launch stream (blockMaxBuf doesn't need zeroing).
+    // Zero control state each launch (2 small cudaMemsetAsync, ~0.5us each).
     TORCH_CHECK(cudaMemsetAsync(ws.retirementCount.data_ptr<int>(), 0, sizeof(int), stream) == cudaSuccess);
     TORCH_CHECK(cudaMemsetAsync(ws.readyFlag.data_ptr<int>(), 0, sizeof(int), stream) == cudaSuccess);
 
@@ -656,11 +658,12 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
 
         auto [packedFallback, sfFallback] = fp4_quantize(
             self, globalScaleTensor, sfVecSize, sfUseUE8M0, isSfSwizzledLayout, 1, scaleRule);
+        // Signal fallback path taken.
+        amaxScale[2] = 0.0f;
         return {packedFallback, sfFallback, amaxScale};
     }
 
-    // Signal that fused path was taken (amaxScale[2] = 1.0).
-    // Fallback leaves it 0.0 (from at::zeros init).
+    // Signal that fused path was taken.
     amaxScale[2] = 1.0f;
     return {valueE2M1, scaleFP8SF, amaxScale};
 }
