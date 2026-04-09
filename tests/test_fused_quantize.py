@@ -958,125 +958,6 @@ def benchmark_v2_vs_v1_static(warmup=20, repeat=100):
     print("=" * 80)
 
 
-# ---------------------------------------------------------------------------
-# V3 Fused Kernel Tests (8 elts/thread, 3 blocks/SM)
-# ---------------------------------------------------------------------------
-
-@pytest.mark.parametrize("dtype", DTYPES, ids=["bf16", "fp16"])
-@pytest.mark.parametrize("shape", SHAPES, ids=[f"{m}x{n}" for m, n in SHAPES])
-@pytest.mark.parametrize("rule", ADAPTIVE_RULES)
-def test_v3_vs_v2(shape, dtype, rule):
-    """V3 amax/global_scale must match V2; FP4 output may differ at boundary SF blocks
-    due to different error accumulation order (8 elts/thread vs 16 elts/thread)."""
-    m, n = shape
-    x = torch.randn(m, n, dtype=dtype, device="cuda")
-    rule_int = {"mse": 1, "mae": 2, "abs_max": 3}[rule]
-    qr = 1536.0
-
-    # V2 path
-    p_v2, sf_v2, info_v2 = torch.ops.tllm_linear_lite.fp4_quantize_fused(
-        x, 16, False, True, rule_int, qr, 1e-12, 0, 0, 0)
-
-    # V3 path (forceV3=1)
-    p_v3, sf_v3, info_v3 = torch.ops.tllm_linear_lite.fp4_quantize_fused(
-        x, 16, False, True, rule_int, qr, 1e-12, 0, 0, 1)
-
-    assert info_v2[2].item() > 0.5, "V2 should take fused path"
-    assert info_v3[2].item() > 0.5, "V3 should take fused path"
-
-    # Phase 1 (amax/global_scale) must be identical — same reduction logic.
-    assert info_v2[0].item() == pytest.approx(info_v3[0].item(), rel=1e-6), \
-        f"amax mismatch at {shape}, {dtype}, {rule}"
-    assert info_v2[1].item() == pytest.approx(info_v3[1].item(), rel=1e-6), \
-        f"global_scale mismatch at {shape}, {dtype}, {rule}"
-
-    # FP4 output: allow ≤0.5% differing bytes from error accumulation order difference.
-    diff_bytes = (p_v2 != p_v3).sum().item()
-    total_bytes = p_v2.numel()
-    diff_pct = diff_bytes / total_bytes * 100
-    assert diff_pct < 0.5, \
-        f"V3 vs V2 FP4 diff {diff_pct:.3f}% ({diff_bytes}/{total_bytes}) at {shape}, {dtype}, {rule}"
-
-
-@pytest.mark.parametrize("rule", ADAPTIVE_RULES)
-def test_v3_stress(rule):
-    """V3 stress test: 1000 calls across all shapes."""
-    rule_int = {"mse": 1, "mae": 2, "abs_max": 3}[rule]
-    qr = 1536.0
-    for m, n in SHAPES:
-        x = torch.randn(m, n, dtype=torch.bfloat16, device="cuda")
-        for _ in range(200):
-            torch.ops.tllm_linear_lite.fp4_quantize_fused(
-                x, 16, False, True, rule_int, qr, 1e-12, 0, 0, 1)
-    torch.cuda.synchronize()
-
-
-# ---------------------------------------------------------------------------
-# V3 Benchmarks
-# ---------------------------------------------------------------------------
-
-def benchmark_v3_vs_v2_adaptive(warmup=20, repeat=100):
-    """Benchmark v3 (8 elts/thread, 3 blocks/SM) vs v2 (16 elts/thread, 2 blocks/SM)."""
-    print()
-    print("=" * 100)
-    print("V3 Adaptive (8 elts/thread, 3 blocks/SM) vs V2 Adaptive (16 elts/thread, 2 blocks/SM)")
-    print("=" * 100)
-    header = f"{'Shape':>15} {'Rule':>8} {'V2(us)':>10} {'V3(us)':>10} {'V3/V2':>8}"
-    print(header)
-    print("-" * 100)
-
-    for m, n in SHAPES:
-        for rule_int, rule_name in [(1, "MSE"), (2, "MAE"), (3, "ABS_MAX")]:
-            x = torch.randn(m, n, dtype=torch.bfloat16, device="cuda")
-            qr = 1536.0
-
-            def v2_fn():
-                torch.ops.tllm_linear_lite.fp4_quantize_fused(
-                    x, 16, False, True, rule_int, qr, 1e-12, 0, 0, 0)
-
-            def v3_fn():
-                torch.ops.tllm_linear_lite.fp4_quantize_fused(
-                    x, 16, False, True, rule_int, qr, 1e-12, 0, 0, 1)
-
-            v2_us = _time_fn(v2_fn, warmup, repeat)
-            v3_us = _time_fn(v3_fn, warmup, repeat)
-            ratio = v3_us / v2_us
-            print(f"({m:>5},{n})  {rule_name:>8}  {v2_us:>8.1f}  {v3_us:>8.1f}  {ratio:>7.2f}x")
-
-    print("=" * 100)
-
-
-def benchmark_v3_vs_split_adaptive(warmup=20, repeat=100):
-    """Benchmark v3 fused vs split for adaptive rules."""
-    print()
-    print("=" * 100)
-    print("V3 Fused Adaptive vs Split Adaptive (bf16)")
-    print("=" * 100)
-    header = f"{'Shape':>15} {'Rule':>8} {'Split(us)':>10} {'V3(us)':>10} {'Speedup':>8}"
-    print(header)
-    print("-" * 100)
-
-    for m, n in SHAPES:
-        for rule_int, rule_name in [(1, "MSE"), (2, "MAE"), (3, "ABS_MAX")]:
-            x = torch.randn(m, n, dtype=torch.bfloat16, device="cuda")
-            qr = 1536.0
-
-            def split_fn():
-                buf = torch.ops.tllm_linear_lite.calculate_global_amax(x, qr, 1e-12)
-                torch.ops.tllm_linear_lite.fp4_quantize(x, buf[1:2], 16, False, True, 1, rule_int)
-
-            def v3_fn():
-                torch.ops.tllm_linear_lite.fp4_quantize_fused(
-                    x, 16, False, True, rule_int, qr, 1e-12, 0, 0, 1)
-
-            split_us = _time_fn(split_fn, warmup, repeat)
-            v3_us = _time_fn(v3_fn, warmup, repeat)
-            speedup = split_us / v3_us
-            print(f"({m:>5},{n})  {rule_name:>8}  {split_us:>8.1f}  {v3_us:>8.1f}  {speedup:>7.2f}x")
-
-    print("=" * 100)
-
-
 if __name__ == "__main__":
     import sys
     if "--benchmark" in sys.argv:
@@ -1085,12 +966,7 @@ if __name__ == "__main__":
         benchmark_fused_v2_adaptive()
         benchmark_fused_v2_adaptive_near_threshold()
         benchmark_v2_vs_v1_static()
-        benchmark_v3_vs_v2_adaptive()
-        benchmark_v3_vs_split_adaptive()
     elif "--benchmark-near-threshold" in sys.argv:
         benchmark_fused_v2_adaptive_near_threshold()
-    elif "--benchmark-v3" in sys.argv:
-        benchmark_v3_vs_v2_adaptive()
-        benchmark_v3_vs_split_adaptive()
     else:
         pytest.main([__file__, "-v"])

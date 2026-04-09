@@ -143,20 +143,6 @@ bool invokeFusedPrologueQuantizationV2(
     cudaStream_t stream = 0,
     int testMaxActiveBlocks = 0);
 
-/// Fused prologue + quantization V3 (adaptive only): __launch_bounds__(512, 3).
-/// Uses cvt_warp_fp16_to_fp4_adaptive_v2 (8 elts/thread) for lower register pressure.
-/// 2D grid (rows × column tiles). Only supports adaptive rules (Rule != NONE).
-template <typename T, int SF_VEC_SIZE = 16, AdaptiveScaleRule Rule = AdaptiveScaleRule::MSE>
-bool invokeFusedPrologueQuantizationV3(
-    int m, int n, T const* input,
-    float quantRange, float eps,
-    int64_t* output, int32_t* SFOutput,
-    QuantizationSFLayout layout,
-    int multiProcessorCount,
-    float* blockMaxBuf, int* retirementCount, float* globalScaleOut, int* readyFlag,
-    cudaStream_t stream = 0,
-    int testMaxActiveBlocks = 0);
-
 } // namespace kernels
 
  TRTLLM_NAMESPACE_END

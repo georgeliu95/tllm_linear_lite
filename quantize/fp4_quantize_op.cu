@@ -421,8 +421,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
     double quantRange,
     double eps,
     int64_t testMaxActiveBlocks,
-    int64_t forceV2,
-    int64_t forceV3)
+    int64_t forceV2)
 {
     CHECK_TH_CUDA(self);
     CHECK_CONTIGUOUS(self);
@@ -565,22 +564,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
         amaxScale.data_ptr<float>(), ws.readyFlag.data_ptr<int>(),                                 \
         stream, static_cast<int>(testMaxActiveBlocks))
 
-// V3 fused launch (__launch_bounds__(512, 3), ~42 regs/thread, adaptive only).
-#define TRY_FUSED_V3_LAUNCH(T, RULE)                                                               \
-    fusedTaken = tensorrt_llm::kernels::invokeFusedPrologueQuantizationV3<                         \
-        T, 16, tensorrt_llm::kernels::AdaptiveScaleRule::RULE>(                                    \
-        m, k, reinterpret_cast<T const*>(self.data_ptr()),                                         \
-        static_cast<float>(quantRange), static_cast<float>(eps),                                   \
-        reinterpret_cast<int64_t*>(valueE2M1.data_ptr()),                                          \
-        reinterpret_cast<int32_t*>(scaleFP8SF.data_ptr()),                                         \
-        layout, mMultiProcessorCount,                                                              \
-        ws.blockMaxBuf.data_ptr<float>(), ws.retirementCount.data_ptr<int>(),                      \
-        amaxScale.data_ptr<float>(), ws.readyFlag.data_ptr<int>(),                                 \
-        stream, static_cast<int>(testMaxActiveBlocks))
-
-// Dispatch macro: tries v1 for static_6, v3 or v2 for adaptive rules.
+// Dispatch macro: tries v1 for static_6, v2 for adaptive rules.
 // forceV2 > 0 skips v1 and goes directly to v2 NONE (test isolation for AC-2).
-// forceV3 > 0 forces v3 for adaptive rules (benchmark/test isolation).
 #define FUSED_DISPATCH(T)                                                                          \
     do {                                                                                           \
         if (scaleRule == 0)                                                                        \
@@ -597,16 +582,13 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
             }                                                                                      \
         }                                                                                          \
         else if (scaleRule == 1) {                                                                 \
-            if (forceV3 > 0) { TRY_FUSED_V3_LAUNCH(T, MSE); }                                    \
-            else { TRY_FUSED_V2_LAUNCH(T, MSE); }                                                 \
+            TRY_FUSED_V2_LAUNCH(T, MSE);                                                          \
         }                                                                                          \
         else if (scaleRule == 2) {                                                                 \
-            if (forceV3 > 0) { TRY_FUSED_V3_LAUNCH(T, MAE); }                                    \
-            else { TRY_FUSED_V2_LAUNCH(T, MAE); }                                                 \
+            TRY_FUSED_V2_LAUNCH(T, MAE);                                                          \
         }                                                                                          \
         else if (scaleRule == 3) {                                                                 \
-            if (forceV3 > 0) { TRY_FUSED_V3_LAUNCH(T, ABS_MAX); }                                \
-            else { TRY_FUSED_V2_LAUNCH(T, ABS_MAX); }                                             \
+            TRY_FUSED_V2_LAUNCH(T, ABS_MAX);                                                      \
         }                                                                                          \
     } while (0)
 
@@ -629,7 +611,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
 
 #undef TRY_FUSED_V1_LAUNCH
 #undef TRY_FUSED_V2_LAUNCH
-#undef TRY_FUSED_V3_LAUNCH
 #undef FUSED_DISPATCH
 
     } // end if (configEligible)
@@ -700,7 +681,7 @@ TORCH_LIBRARY_FRAGMENT(tllm_linear_lite, m)
         "fp4_quantize_fused(Tensor input, int sfVecSize, "
         "bool sfUseUE8M0=False, bool isSfSwizzledLayout=True, "
         "int scaleRule=0, float quantRange=2688.0, float eps=1e-12, "
-        "int testMaxActiveBlocks=0, int forceV2=0, int forceV3=0) -> (Tensor, Tensor, Tensor)");
+        "int testMaxActiveBlocks=0, int forceV2=0) -> (Tensor, Tensor, Tensor)");
 }
 
 TORCH_LIBRARY_IMPL(tllm_linear_lite, CUDA, m)
