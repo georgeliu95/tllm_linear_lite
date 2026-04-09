@@ -945,7 +945,7 @@ def benchmark_fused_v2_adaptive_near_threshold(warmup=20, repeat=100):
     """
     _benchmark_adaptive_shapes(
         NEAR_THRESHOLD_SHAPES,
-        f"Fused V2 Adaptive vs Split Adaptive — Near-Threshold Shapes (bf16, threshold=30M)",
+        f"Fused V2 Adaptive vs Split Adaptive — Near-Threshold Shapes (bf16, threshold=51M)",
         warmup, repeat)
 
 
