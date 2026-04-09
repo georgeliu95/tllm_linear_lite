@@ -1515,7 +1515,7 @@ opt_quantize_with_block_size_adaptive_v2(
 // Workspace:
 //   blockMaxBuf[gridDim.x]  — per-CTA partial amax
 //   retirementCount[1]      — atomic ticket counter (must be 0 on first call, self-resets)
-//   globalScaleOut[3]       — [amax, quantRange/amax, route_flag]
+//   globalScaleOut[2]       — [amax, quantRange/amax]
 
 template <BlockScaleQuantizationType quantization_type, class Type, int SF_VEC_SIZE, bool UE8M0_SF>
 __global__ void
@@ -1588,7 +1588,6 @@ fused_prologue_quantize_v1(
             float amax = fmaxf(maxVal, eps);
             globalScaleOut[0] = amax;
             globalScaleOut[1] = quantRange / amax;
-            globalScaleOut[2] = 1.0f;  // route_flag: fused path taken
             __threadfence();
             // Self-resetting barrier: reset retirementCount to 0 as the signal
             // AND preparation for the next launch. See fused_phase1_amax_barrier
@@ -1732,7 +1731,6 @@ __device__ __noinline__ void fused_phase1_amax_barrier(
             float amax = fmaxf(maxVal, eps);
             globalScaleOut[0] = amax;
             globalScaleOut[1] = quantRange / amax;
-            globalScaleOut[2] = 1.0f;  // route_flag: fused path taken
             __threadfence();
             // Reset retirementCount to 0 as the barrier signal AND self-reset
             // for the next launch. All blocks have already done their atomicAdd,

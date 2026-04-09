@@ -461,11 +461,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
         : tensorrt_llm::computeLinearLayoutSFSize(m, k / sfVecSize);
     at::Tensor scaleFP8SF = at::empty({SFSize}, self.options().dtype(SF_DTYPE));
 
-    // Output: [amax, global_scale, route_flag]
-    // route_flag: 1.0 = fused path taken, 0.0 = fallback to split
-    // Use at::empty to avoid a GPU fill kernel launch; all 3 values are written
-    // by the fused kernel or host-side before return.
-    at::Tensor amaxScale = at::empty({3}, self.options().dtype(torch::kFloat32));
+    // Output: [amax, global_scale]
+    at::Tensor amaxScale = at::empty({2}, self.options().dtype(torch::kFloat32));
 
     // Per-device SM count (not a single thread_local scalar).
     int mMultiProcessorCount = 0;
@@ -653,12 +650,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
 
         auto [packedFallback, sfFallback] = fp4_quantize(
             self, globalScaleTensor, sfVecSize, sfUseUE8M0, isSfSwizzledLayout, 1, scaleRule);
-        // Signal fallback path taken.
-        amaxScale[2] = 0.0f;
         return {packedFallback, sfFallback, amaxScale};
     }
 
-    // route_flag (amaxScale[2]) is written by the fused kernel itself (1.0f).
     return {valueE2M1, scaleFP8SF, amaxScale};
 }
 

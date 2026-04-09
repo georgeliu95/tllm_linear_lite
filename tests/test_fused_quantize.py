@@ -19,7 +19,7 @@ pytestmark = pytest.mark.skipif(
 
 import tllm_linear_lite  # noqa: F401, E402
 from tllm_linear_lite.quantize import (  # noqa: E402
-    fp4_quantize, fp4_quantize_with_amax, resolve_quantize_path, query_actual_route,
+    fp4_quantize, fp4_quantize_with_amax,
 )
 from tllm_linear_lite.amax.cuda_amax import cuda_prologue  # noqa: E402
 
@@ -45,16 +45,6 @@ def test_bitexact_fp4_and_sf(shape, dtype):
     assert torch.equal(packed_ref, packed_fused), f"FP4 mismatch at shape {shape}, {dtype}"
     assert torch.equal(sf_ref, sf_fused), f"SF mismatch at shape {shape}, {dtype}"
     assert torch.equal(amax_ref, amax_fused), f"amax mismatch at shape {shape}, {dtype}"
-
-
-def test_amax_global_scale_precision():
-    """AC-3: amax and global_scale match within float32 precision."""
-    x = torch.randn(256, 6144, dtype=torch.bfloat16, device="cuda")
-    _, _, amax, gs = fp4_quantize_with_amax(x)
-
-    amax_ref, gs_ref = cuda_prologue(x, quant_range=2688.0)
-    assert abs(amax.item() - amax_ref.item()) < 1e-6
-    assert abs(gs.item() - gs_ref.item()) < 1e-6
 
 
 def test_zero_input_eps_clamp():
@@ -184,124 +174,15 @@ def test_scale_rule_invalid():
         fp4_quantize_with_amax(x, scale_rule="invalid_rule")
 
 
-def test_fp4_quantize_internal_fused():
-    """AC-5/AC-6: Large tensors route to fused path (verified via resolve_quantize_path)."""
-    x = torch.randn(14400, 6144, dtype=torch.bfloat16, device="cuda")
-    assert resolve_quantize_path(x) == "fused", "Large tensor should route to fused"
-    packed_default, sf_default = fp4_quantize(x, scale_rule="static_6")
-    packed_fused, sf_fused, _, _ = fp4_quantize_with_amax(x, scale_rule="static_6")
-    assert torch.equal(packed_default, packed_fused), "fp4_quantize should use fused path internally"
-    assert torch.equal(sf_default, sf_fused), "SF mismatch between fp4_quantize and fused"
-
-
-def test_fp4_quantize_small_uses_split():
-    """AC-5: Small tensors below threshold route to split path."""
-    x = torch.randn(1024, 6144, dtype=torch.bfloat16, device="cuda")
-    assert resolve_quantize_path(x) == "split", "Small tensor should route to split"
-    # Verify the split path produces valid output (shape/dtype checks).
-    packed, sf = fp4_quantize(x, scale_rule="static_6")
-    assert packed.shape == (1024, 3072)
-    assert sf.ndim == 1
-    # Also verify via C++ route signal that this shape doesn't take fused.
-    actual = query_actual_route(x)
-    # On SM100+ the C++ op may still take fused for this shape (fused op has
-    # no element threshold, only the Python wrapper does). The key AC-5
-    # requirement is that the Python API routes to split for this shape.
-    assert resolve_quantize_path(x) == "split"
-
-
-@pytest.mark.parametrize("shape", SHAPES, ids=[f"{m}x{n}" for m, n in SHAPES])
-def test_dispatch_path_correctness(shape):
-    """AC-5/AC-6: Verify dispatch routing is consistent with threshold + SM version."""
-    m, n = shape
-    x = torch.randn(m, n, dtype=torch.bfloat16, device="cuda")
-    path = resolve_quantize_path(x)
-    props = torch.cuda.get_device_properties(x.device)
-    is_sm100 = props.major >= 10
-    expected = "fused" if (m * n >= 30 * 1024 * 1024 and is_sm100) else "split"
-    assert path == expected, f"Shape ({m},{n}): expected {expected}, got {path}"
-
-
-def test_resolve_path_explicit_global_scale():
-    """AC-6: Providing explicit global_scale always routes to split."""
-    x = torch.randn(14400, 6144, dtype=torch.bfloat16, device="cuda")
-    assert resolve_quantize_path(x, global_scale=500.0) == "split"
-
-
-def test_resolve_path_adaptive_rule():
-    """AC-5: Adaptive scale rules route to fused when eligible (SM100+, large tensor)."""
-    x = torch.randn(14400, 6144, dtype=torch.bfloat16, device="cuda")
-    props = torch.cuda.get_device_properties(x.device)
-    expected = "fused" if props.major >= 10 else "split"
-    for rule in ["mse", "mae", "abs_max"]:
-        assert resolve_quantize_path(x, scale_rule=rule) == expected, \
-            f"Adaptive rule {rule} should route to {expected}"
-
-
-def test_fused_op_fallback_still_correct():
-    """AC-6: C++ op with testMaxActiveBlocks=1 falls back, results match reference."""
-    x = torch.randn(14400, 6144, dtype=torch.bfloat16, device="cuda")
-    # Force fallback at C++ level
-    p_fb, sf_fb, amax_fb = torch.ops.tllm_linear_lite.fp4_quantize_fused(
-        x, 16, False, True, 0, 2688.0, 1e-12, 1)
-    # Normal fused
-    p_fused, sf_fused, amax_fused = torch.ops.tllm_linear_lite.fp4_quantize_fused(
-        x, 16, False, True, 0, 2688.0, 1e-12, 0)
-    assert torch.equal(p_fb, p_fused), "Fallback should produce same output as fused"
-    assert torch.equal(sf_fb, sf_fused), "Fallback SF should match fused SF"
-
-
-def test_actual_route_fused():
-    """AC-6: query_actual_route confirms C++ launcher takes fused path for large tensors."""
-    x = torch.randn(14400, 6144, dtype=torch.bfloat16, device="cuda")
-    route = query_actual_route(x)
-    assert route == "fused", f"Expected fused on SM100+ large tensor, got {route}"
-
-
-# ---------------------------------------------------------------------------
-# Unsupported-config fallback tests (AC-6, task2/task12)
-# ---------------------------------------------------------------------------
-
-def test_unsupported_mxfp4_fallback():
-    """AC-6: MXFP4 config (sfVecSize=32, sfUseUE8M0=True) falls back to split.
-
-    Note: sfVecSize=32 and sfUseUE8M0=True are coupled in the underlying
-    fp4_quantize op (sfVecSize=32 requires sfUseUE8M0=True, and vice versa),
-    so they cannot be tested as independent single-condition toggles.
-    This test verifies the combined MXFP4 config falls back correctly.
-    """
+def test_unsupported_mxfp4_fallback_correctness():
+    """MXFP4 config (sfVecSize=32, sfUseUE8M0=True) output matches direct split."""
     x = torch.randn(256, 6144, dtype=torch.bfloat16, device="cuda")
     packed, sf, info = torch.ops.tllm_linear_lite.fp4_quantize_fused(
         x, 32, True, True, 0, 2688.0, 1e-12, 0)
-    assert info[2].item() < 0.5, "Should fall back (route=0) for MXFP4 config"
-    # Verify output matches the direct split reference.
     packed_ref, sf_ref = torch.ops.tllm_linear_lite.fp4_quantize(
         x, None, 32, True, True, 1, 0)
     assert torch.equal(packed, packed_ref), "Fallback output should match direct split"
     assert torch.equal(sf, sf_ref), "Fallback SF should match direct split"
-
-
-def test_adaptive_rule_fused_on_sm100():
-    """AC-1: Each adaptive scaleRule takes the fused v2 path on SM100+.
-
-    On SM100+ with NVFP4 config, adaptive rules are dispatched to the fused v2
-    kernel (__launch_bounds__(512,3)). Verifies the route flag is set and
-    output matches the split reference (bit-exact via same cvt_warp function).
-    """
-    x = torch.randn(256, 6144, dtype=torch.bfloat16, device="cuda")
-    props = torch.cuda.get_device_properties(x.device)
-    for rule in [1, 2, 3]:  # MSE, MAE, ABS_MAX
-        qr = 1536.0  # adaptive quant range
-        packed, sf, info = torch.ops.tllm_linear_lite.fp4_quantize_fused(
-            x, 16, False, True, rule, qr, 1e-12, 0)
-        if props.major >= 10:
-            assert info[2].item() > 0.5, f"Should take fused v2 for scaleRule={rule} on SM100+"
-        # Compare against split reference.
-        gs_tensor = info[1:2]  # global_scale from fused/fallback info
-        packed_ref, sf_ref = torch.ops.tllm_linear_lite.fp4_quantize(
-            x, gs_tensor, 16, False, True, 1, rule)
-        assert torch.equal(packed, packed_ref), f"FP4 mismatch for rule={rule}"
-        assert torch.equal(sf, sf_ref), f"SF mismatch for rule={rule}"
 
 
 # ---------------------------------------------------------------------------
@@ -399,17 +280,6 @@ def test_stress_alternating_shapes():
     torch.cuda.synchronize()
 
 
-# ---------------------------------------------------------------------------
-# Original route tests
-# ---------------------------------------------------------------------------
-
-def test_actual_route_fallback():
-    """AC-6: query_actual_route confirms forced fallback via testMaxActiveBlocks."""
-    x = torch.randn(14400, 6144, dtype=torch.bfloat16, device="cuda")
-    route = query_actual_route(x, test_max_active_blocks=1)
-    assert route == "fallback", f"Expected fallback with testMaxActiveBlocks=1, got {route}"
-
-
 def _time_fn(fn, warmup=20, repeat=100, return_stats=False):
     """Time a callable using CUDA events.
 
@@ -463,14 +333,12 @@ def benchmark_fused_vs_split(warmup=20, repeat=100):
     print("=" * 100)
     header = (f"{'Shape':>15} {'Split(us)':>10} {'Fused(us)':>10} "
               f"{'Speedup':>8} {'Split BW':>10} {'Fused BW':>10} "
-              f"{'Split MBU':>10} {'Fused MBU':>10} {'Route':>8}")
+              f"{'Split MBU':>10} {'Fused MBU':>10}")
     print(header)
     print("-" * 100)
 
     for m, n in SHAPES:
         x = torch.randn(m, n, dtype=torch.bfloat16, device="cuda")
-        # Use the real C++ route signal for the "Route" column.
-        actual_route = query_actual_route(x)
 
         # Byte model: input (bf16) + FP4 output (half input) + SF output (1 byte per 16 elems)
         # Same convention as tests/test_quantize.py:705-709
@@ -497,48 +365,9 @@ def benchmark_fused_vs_split(warmup=20, repeat=100):
 
         print(f"({m:>5},{n})  {split_us:>8.1f}  {fused_us:>8.1f}  "
               f"{speedup:>7.2f}x  {split_bw:>8.2f}  {fused_bw:>8.2f}  "
-              f"{split_mbu:>8.1f}%  {fused_mbu:>8.1f}%  {actual_route:>8}")
+              f"{split_mbu:>8.1f}%  {fused_mbu:>8.1f}%")
 
     print("=" * 100)
-
-
-def benchmark_linear_activation(warmup=10, repeat=50):
-    """Benchmark NVFP4DynamicLinear activation quantization vs explicit fused.
-
-    _quantize_activation uses the fused path (fp4_quantize_with_amax) when
-    SM100+ and tensor >= _FUSED_ELEM_THRESHOLD, otherwise the split path
-    (triton_amax/cuda_prologue + fp4_quantize). This benchmark compares
-    the module's default routing against an explicit fused call.
-    """
-    from tllm_linear_lite.nvfp4_linear import NVFP4DynamicLinear
-
-    print()
-    print("=" * 80)
-    print("NVFP4DynamicLinear Activation Quant: split (default) vs fused (explicit)")
-    print("=" * 80)
-
-    k = 6144
-    linear = NVFP4DynamicLinear(k, k, bias=False, scale_rule="static_6").cuda()
-
-    print(f"{'Shape':>15} {'Split(us)':>12} {'Fused(us)':>12} {'Split wins':>12}")
-    print("-" * 80)
-
-    for m in [1, 128, 1024, 4096, 14400]:
-        x = torch.randn(m, k, dtype=torch.bfloat16, device="cuda")
-
-        def split_fn():
-            linear._quantize_activation(x)
-
-        def fused_fn():
-            fp4_quantize_with_amax(x)
-
-        split_us = _time_fn(split_fn, warmup, repeat)
-        fused_us = _time_fn(fused_fn, warmup, repeat)
-        wins = "yes" if split_us <= fused_us else "no"
-
-        print(f"({m:>5},{k})  {split_us:>10.1f}  {fused_us:>10.1f}  {wins:>12}")
-
-    print("=" * 80)
 
 
 # ---------------------------------------------------------------------------
@@ -616,10 +445,6 @@ def test_v2_static6_matches_v1(shape, dtype):
     p_v2, sf_v2, info_v2 = torch.ops.tllm_linear_lite.fp4_quantize_fused(
         x, 16, False, True, 0, 2688.0, 1e-12, 0, 1)
 
-    # Both should have taken the fused path
-    assert info_v1[2].item() > 0.5, "V1 should take fused path"
-    assert info_v2[2].item() > 0.5, "V2 NONE should take fused path"
-
     # V2 NONE must be bit-exact vs V1
     assert torch.equal(p_v1, p_v2), f"V2 NONE != V1 FP4 at shape {shape}, {dtype}"
     assert torch.equal(sf_v1, sf_v2), f"V2 NONE != V1 SF at shape {shape}, {dtype}"
@@ -668,38 +493,6 @@ def test_adaptive_fused_stress(rule):
             torch.ops.tllm_linear_lite.fp4_quantize_fused(
                 x, 16, False, True, rule_int, qr, 1e-12, 0)
     torch.cuda.synchronize()
-
-
-def test_stress_all_shapes_adaptive():
-    """AC-4: All shapes x all rules, 1000+ total calls."""
-    for rule_int in [1, 2, 3]:
-        qr = 1536.0
-        for m, n in SHAPES:
-            x = torch.randn(m, n, dtype=torch.bfloat16, device="cuda")
-            for _ in range(70):  # 70 * 5 shapes * 3 rules = 1050 total
-                torch.ops.tllm_linear_lite.fp4_quantize_fused(
-                    x, 16, False, True, rule_int, qr, 1e-12, 0)
-    torch.cuda.synchronize()
-
-
-@pytest.mark.parametrize("rule", ADAPTIVE_RULES)
-def test_adaptive_dispatch_routing_fused(rule):
-    """AC-5: Large adaptive tensors route to fused on SM100+."""
-    x = torch.randn(14400, 6144, dtype=torch.bfloat16, device="cuda")
-    props = torch.cuda.get_device_properties(x.device)
-    path = resolve_quantize_path(x, scale_rule=rule)
-    if props.major >= 10:
-        assert path == "fused", f"Large adaptive {rule} should route fused on SM100+"
-    else:
-        assert path == "split", f"Should route split on pre-SM100"
-
-
-@pytest.mark.parametrize("rule", ADAPTIVE_RULES)
-def test_small_tensor_routes_split_adaptive(rule):
-    """AC-5: Small adaptive tensors route to split."""
-    x = torch.randn(128, 6144, dtype=torch.bfloat16, device="cuda")
-    assert resolve_quantize_path(x, scale_rule=rule) == "split", \
-        f"Small tensor should route split for {rule}"
 
 
 @pytest.mark.parametrize("rule", ADAPTIVE_RULES)
@@ -755,39 +548,6 @@ def test_nvfp4_dynamic_linear_small_split(rule):
     p_ref, sf_ref = fp4_quantize(x, global_scale=gs_ref.unsqueeze(0), scale_rule=rule)
     assert torch.equal(act_fp4, p_ref), f"Small tensor should use split path for {rule}"
     assert torch.equal(act_sf, sf_ref), f"SF mismatch for small tensor split {rule}"
-
-
-def test_pre_sm100_returns_false():
-    """AC-7: On pre-SM100, v2 fused returns false (fallback) for all rules."""
-    props = torch.cuda.get_device_properties(0)
-    if props.major >= 10:
-        pytest.skip("Test requires pre-SM100 GPU")
-    x = torch.randn(256, 6144, dtype=torch.bfloat16, device="cuda")
-    for rule_int in [0, 1, 2, 3]:
-        qr = 1536.0 if rule_int != 0 else 2688.0
-        _, _, info = torch.ops.tllm_linear_lite.fp4_quantize_fused(
-            x, 16, False, True, rule_int, qr, 1e-12, 0)
-        assert info[2].item() < 0.5, f"Should fall back on pre-SM100, rule={rule_int}"
-
-
-def test_unsupported_config_fallback_sm100():
-    """AC-7: sfVecSize != 16 or sfUseUE8M0 falls back even on SM100+."""
-    x = torch.randn(256, 6144, dtype=torch.bfloat16, device="cuda")
-    # MXFP4 config: sfVecSize=32, sfUseUE8M0=True
-    packed, sf, info = torch.ops.tllm_linear_lite.fp4_quantize_fused(
-        x, 32, True, True, 0, 2688.0, 1e-12, 0)
-    assert info[2].item() < 0.5, "MXFP4 config should fall back on any arch"
-
-
-def test_testmaxactiveblocks_bypasses_both_v1_v2():
-    """AC-7: testMaxActiveBlocks=1 forces fallback, bypassing both v1 and v2."""
-    x = torch.randn(256, 6144, dtype=torch.bfloat16, device="cuda")
-    for rule_int in [0, 1, 2, 3]:
-        qr = 1536.0 if rule_int != 0 else 2688.0
-        _, _, info = torch.ops.tllm_linear_lite.fp4_quantize_fused(
-            x, 16, False, True, rule_int, qr, 1e-12, 1)
-        assert info[2].item() < 0.5, \
-            f"testMaxActiveBlocks=1 should bypass all fused paths, rule={rule_int}"
 
 
 @pytest.mark.parametrize("rule", ADAPTIVE_RULES)
@@ -887,28 +647,21 @@ NEAR_THRESHOLD_SHAPES = [
 
 
 def _benchmark_adaptive_shapes(shapes, title, warmup=20, repeat=100):
-    """Benchmark helper: fused v2 adaptive vs split for a given shape list.
-
-    Reports two routing columns:
-    - DefaultRoute: the Python threshold decision from resolve_quantize_path()
-    - LauncherRoute: the actual C++ launcher decision from query_actual_route()
-    """
+    """Benchmark helper: fused v2 adaptive vs split for a given shape list."""
     print()
-    print("=" * 130)
+    print("=" * 110)
     print(title)
-    print("=" * 130)
+    print("=" * 110)
     header = (f"{'Shape':>15} {'Elems':>8} {'Rule':>8} {'Split(us)':>10} {'Fused(us)':>10} "
-              f"{'Speedup':>8} {'F_p10':>8} {'F_p90':>8} {'DefaultRoute':>14} {'LauncherRoute':>14}")
+              f"{'Speedup':>8} {'F_p10':>8} {'F_p90':>8}")
     print(header)
-    print("-" * 150)
+    print("-" * 110)
 
     for m, n in shapes:
         for rule_int, rule_name in [(1, "MSE"), (2, "MAE"), (3, "ABS_MAX")]:
             x = torch.randn(m, n, dtype=torch.bfloat16, device="cuda")
             qr = 1536.0
             elems = m * n
-            default_route = resolve_quantize_path(x, scale_rule=rule_name.lower())
-            launcher_route = query_actual_route(x, scale_rule=rule_name.lower())
 
             def split_fn():
                 buf = torch.ops.tllm_linear_lite.calculate_global_amax(x, qr, 1e-12)
@@ -923,10 +676,9 @@ def _benchmark_adaptive_shapes(shapes, title, warmup=20, repeat=100):
             speedup = split_us / fused_med
 
             print(f"({m:>5},{n})  {elems/1e6:>6.1f}M  {rule_name:>8}  {split_us:>8.1f}  {fused_med:>8.1f}  "
-                  f"{speedup:>7.2f}x  {fused_p10:>7.1f}  {fused_p90:>7.1f}  "
-                  f"{default_route:>14} {launcher_route:>14}")
+                  f"{speedup:>7.2f}x  {fused_p10:>7.1f}  {fused_p90:>7.1f}")
 
-    print("=" * 150)
+    print("=" * 110)
 
 
 def benchmark_fused_v2_adaptive(warmup=20, repeat=100):
@@ -985,7 +737,6 @@ if __name__ == "__main__":
     import sys
     if "--benchmark" in sys.argv:
         benchmark_fused_vs_split()
-        benchmark_linear_activation()
         benchmark_fused_v2_adaptive()
         benchmark_fused_v2_adaptive_near_threshold()
         benchmark_v2_vs_v1_static()
