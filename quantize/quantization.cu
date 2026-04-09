@@ -607,22 +607,52 @@ bool invokeFusedPrologueQuantizationV2(
         return false;
 
     int numBlocksForM = layout == QuantizationSFLayout::SWIZZLED ? PadUpFn(m, 128) : m;
-    dim3 block(std::min(int(n / CVT_OPT_ELTS_PER_THREAD), 512));
+    int defaultBlockSize = std::min(int(n / CVT_OPT_ELTS_PER_THREAD), 512);
 
     auto* kernelFunc = &fused_prologue_quantize_v2<BlockScaleQuantizationType::FP16_TO_FP4, T, SF_VEC_SIZE, Rule>;
 
-    // Occupancy safety gate: cap grid at actual occupancy for spin-wait barrier.
+    // Runtime block-size tuning: try both the default block size and a smaller
+    // alternative (256 threads). Pick whichever yields higher total grid coverage
+    // (maxActiveBlocks * multiProcessorCount), as more grid blocks means better
+    // row-level parallelism and memory latency hiding.
     int maxActiveBlocksPerSM = 0;
+    dim3 block(defaultBlockSize);
     if (testMaxActiveBlocks > 0)
     {
         maxActiveBlocksPerSM = testMaxActiveBlocks;
     }
     else
     {
-        maxActiveBlocksPerSM = cachedMaxActiveBlocks(kernelFunc, block.x);
+        int defaultOcc = cachedMaxActiveBlocks(kernelFunc, defaultBlockSize);
+        int altBlockSize = 256;
+        if (altBlockSize < defaultBlockSize)
+        {
+            int altOcc = cachedMaxActiveBlocks(kernelFunc, altBlockSize);
+            if (altOcc * altBlockSize > defaultOcc * defaultBlockSize)
+            {
+                // Alternative gives more total threads resident per SM
+                block = dim3(altBlockSize);
+                maxActiveBlocksPerSM = altOcc;
+            }
+            else
+            {
+                maxActiveBlocksPerSM = defaultOcc;
+            }
+        }
+        else
+        {
+            maxActiveBlocksPerSM = defaultOcc;
+        }
     }
     int maxTotalBlocks = maxActiveBlocksPerSM * multiProcessorCount;
     if (maxTotalBlocks < 1)
+    {
+        return false;
+    }
+    // When testMaxActiveBlocks is set as a debug override, enforce the same
+    // strict residency gate as v1: fail if the grid would need to be capped.
+    // This allows tests to force fallback with testMaxActiveBlocks=1.
+    if (testMaxActiveBlocks > 0 && maxTotalBlocks < numBlocksForM)
     {
         return false;
     }
@@ -633,10 +663,40 @@ bool invokeFusedPrologueQuantizationV2(
     config.blockDim = block;
     config.dynamicSmemBytes = 0;
     config.stream = stream;
-    cudaLaunchAttribute attrs[1];
-    attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-    attrs[0].val.programmaticStreamSerializationAllowed = tensorrt_llm::common::getEnvEnablePDL();
-    config.numAttrs = 1;
+
+    // L2 access-policy window: hint the input tensor for persistent L2 caching
+    // when the working set fits within the device L2 budget. This improves Phase 2
+    // reload hit rate (the main benefit of fusing Phase 1 + Phase 2).
+    size_t inputBytes = static_cast<size_t>(m) * n * sizeof(T);
+    static thread_local int cachedL2Size = -1;
+    if (cachedL2Size < 0)
+    {
+        int deviceId = 0;
+        cudaGetDevice(&deviceId);
+        cudaDeviceProp prop;
+        cudaGetDeviceProperties(&prop, deviceId);
+        cachedL2Size = prop.l2CacheSize;
+    }
+
+    cudaLaunchAttribute attrs[2];
+    int numAttrs = 0;
+    attrs[numAttrs].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attrs[numAttrs].val.programmaticStreamSerializationAllowed = tensorrt_llm::common::getEnvEnablePDL();
+    numAttrs++;
+
+    if (inputBytes > 0 && inputBytes <= static_cast<size_t>(cachedL2Size) && cachedL2Size > 0)
+    {
+        cudaAccessPolicyWindow policyWindow = {};
+        policyWindow.base_ptr = const_cast<void*>(static_cast<void const*>(input));
+        policyWindow.num_bytes = inputBytes;
+        policyWindow.hitRatio = 1.0f;
+        policyWindow.hitProp = cudaAccessPropertyPersisting;
+        policyWindow.missProp = cudaAccessPropertyStreaming;
+        attrs[numAttrs].id = cudaLaunchAttributeAccessPolicyWindow;
+        attrs[numAttrs].val.accessPolicyWindow = policyWindow;
+        numAttrs++;
+    }
+    config.numAttrs = numAttrs;
     config.attrs = attrs;
 
     TLLM_CUDA_CHECK(cudaLaunchKernelEx(&config, kernelFunc,

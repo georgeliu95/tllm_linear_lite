@@ -75,10 +75,20 @@ REPEAT = 3     # ncu replays anyway; small repeat to keep profile time reasonabl
 print(f"Profiling rule={rule_name} (int={RULE_INT}), quant_range={QR}")
 
 
+def run_split_amax(x):
+    """Split path Phase 1: amax kernel only."""
+    return torch.ops.tllm_linear_lite.calculate_global_amax(x, QR, EPS)
+
+
+def run_split_quant(x, gs_buf):
+    """Split path Phase 2: quantize kernel only."""
+    torch.ops.tllm_linear_lite.fp4_quantize(x, gs_buf, 16, False, True, 1, RULE_INT)
+
+
 def run_split(x):
     """Split path: separate amax kernel + adaptive quantize kernel."""
-    buf = torch.ops.tllm_linear_lite.calculate_global_amax(x, QR, EPS)
-    torch.ops.tllm_linear_lite.fp4_quantize(x, buf[1:2], 16, False, True, 1, RULE_INT)
+    buf = run_split_amax(x)
+    run_split_quant(x, buf[1:2])
 
 
 def run_fused(x):
@@ -93,19 +103,26 @@ for _ in range(WARMUP):
     run_fused(x_warmup)
 torch.cuda.synchronize()
 
-# Profiled regions — each shape gets its own NVTX range for easy filtering
+# Profiled regions — each shape gets per-kernel NVTX ranges for ncu/nsys filtering
 for m, n in SHAPES:
     tag = f"{m}x{n}"
     x = torch.randn(m, n, dtype=torch.bfloat16, device="cuda")
 
-    # --- Split path ---
-    torch.cuda.nvtx.range_push(f"split_{tag}")
+    # --- Split amax kernel ---
+    torch.cuda.nvtx.range_push(f"split_amax_{tag}")
     for _ in range(REPEAT):
-        run_split(x)
+        buf = run_split_amax(x)
     torch.cuda.synchronize()
     torch.cuda.nvtx.range_pop()
 
-    # --- Fused path ---
+    # --- Split quant kernel ---
+    torch.cuda.nvtx.range_push(f"split_quant_{tag}")
+    for _ in range(REPEAT):
+        run_split_quant(x, buf[1:2])
+    torch.cuda.synchronize()
+    torch.cuda.nvtx.range_pop()
+
+    # --- Fused kernel ---
     torch.cuda.nvtx.range_push(f"fused_{tag}")
     for _ in range(REPEAT):
         run_fused(x)
