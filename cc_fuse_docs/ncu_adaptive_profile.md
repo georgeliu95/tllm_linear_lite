@@ -99,6 +99,23 @@ Benchmark ratio: variable 0.93-1.09x (beyond L2 capacity, high variance)
 
 Root cause: MSE and MAE kernel durations are very similar under ncu replay. The 1-register difference does not change occupancy. Benchmark variance at this shape is high because input (169MB) exceeds L2 (126.5MB), making both rules' fused performance sensitive to cache state.
 
+## nsys Timeline Summary
+
+nsys profile (`nsys profile --trace=cuda,nvtx`) confirms the split vs fused serialization pattern:
+
+**Split path**: `computeGlobalAmaxKernel` and `opt_quantize_with_block_size_adaptive` overlap via PDL. For small shapes, both kernels fit on 148 SMs simultaneously, so the effective total time approaches `max(amax_time, quant_time)` rather than the sum. This PDL overlap is the primary reason split wins at small shapes despite higher total kernel time.
+
+**Fused path**: `fused_prologue_quantize_v2` executes Phase 1 (amax) then spin-waits at the barrier, then executes Phase 2 (quantize) — all within a single kernel. No PDL overlap is possible within a single kernel.
+
+nsys kernel summary (20 invocations across 5 shapes × 3 repeats per path + warmup):
+| Kernel | Total Time | Instances | Median |
+|--------|-----------|-----------|--------|
+| fused_prologue_quantize_v2 | 930us | 20 | 32.7us |
+| opt_quantize_adaptive | 722us | 20 | 22.4us |
+| computeGlobalAmaxKernel | 462us | 20 | 18.2us |
+
+The split quant+amax total (1184us / 20 = 59.2us avg) exceeds fused (46.5us avg), confirming fused is more efficient per-kernel. But the CUDA event benchmark (which captures real-time including PDL overlap) shows split winning at small shapes because the two split kernels execute concurrently.
+
 ## Post-Optimization Key Findings
 
 1. **Fused grid: 592 blocks (4 blocks/SM)** — up from 444 (3 blocks/SM) pre-opt. Barrier optimization (volatile + nanosleep) reduced register pressure enough for occupancy improvement.

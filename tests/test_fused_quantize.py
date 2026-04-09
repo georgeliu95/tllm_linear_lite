@@ -410,20 +410,42 @@ def test_actual_route_fallback():
     assert route == "fallback", f"Expected fallback with testMaxActiveBlocks=1, got {route}"
 
 
-def _time_fn(fn, warmup=20, repeat=100):
-    """Time a callable using CUDA events. Returns median time in microseconds."""
+def _time_fn(fn, warmup=20, repeat=100, return_stats=False):
+    """Time a callable using CUDA events.
+
+    Returns median time in microseconds. If return_stats=True, returns
+    (median, p10, p90) tuple. Automatically reruns at 500 repeats if
+    p90/p10 spread exceeds 15% (measurement protocol compliance).
+    """
     for _ in range(warmup):
         fn()
     torch.cuda.synchronize()
-    starts = [torch.cuda.Event(enable_timing=True) for _ in range(repeat)]
-    ends = [torch.cuda.Event(enable_timing=True) for _ in range(repeat)]
-    for i in range(repeat):
-        starts[i].record()
-        fn()
-        ends[i].record()
-    torch.cuda.synchronize()
-    times = sorted(s.elapsed_time(e) * 1000 for s, e in zip(starts, ends))
-    return times[repeat // 2]  # median in us
+
+    def _measure(n):
+        starts = [torch.cuda.Event(enable_timing=True) for _ in range(n)]
+        ends = [torch.cuda.Event(enable_timing=True) for _ in range(n)]
+        for i in range(n):
+            starts[i].record()
+            fn()
+            ends[i].record()
+        torch.cuda.synchronize()
+        return sorted(s.elapsed_time(e) * 1000 for s, e in zip(starts, ends))
+
+    times = _measure(repeat)
+    median = times[len(times) // 2]
+    p10 = times[len(times) // 10]
+    p90 = times[int(len(times) * 0.9)]
+
+    # Variance protocol: rerun at 500 reps if p90/p10 spread > 15%
+    if p10 > 0 and (p90 / p10 - 1.0) > 0.15:
+        times = _measure(500)
+        median = times[250]
+        p10 = times[50]
+        p90 = times[450]
+
+    if return_stats:
+        return median, p10, p90
+    return median
 
 
 def _get_peak_bw():
@@ -876,9 +898,9 @@ def _benchmark_adaptive_shapes(shapes, title, warmup=20, repeat=100):
     print(title)
     print("=" * 130)
     header = (f"{'Shape':>15} {'Elems':>8} {'Rule':>8} {'Split(us)':>10} {'Fused(us)':>10} "
-              f"{'Speedup':>8} {'DefaultRoute':>14} {'LauncherRoute':>14}")
+              f"{'Speedup':>8} {'F_p10':>8} {'F_p90':>8} {'DefaultRoute':>14} {'LauncherRoute':>14}")
     print(header)
-    print("-" * 130)
+    print("-" * 150)
 
     for m, n in shapes:
         for rule_int, rule_name in [(1, "MSE"), (2, "MAE"), (3, "ABS_MAX")]:
@@ -897,13 +919,14 @@ def _benchmark_adaptive_shapes(shapes, title, warmup=20, repeat=100):
                     x, 16, False, True, rule_int, qr, 1e-12, 0)
 
             split_us = _time_fn(split_fn, warmup, repeat)
-            fused_us = _time_fn(fused_fn, warmup, repeat)
-            speedup = split_us / fused_us
+            fused_med, fused_p10, fused_p90 = _time_fn(fused_fn, warmup, repeat, return_stats=True)
+            speedup = split_us / fused_med
 
-            print(f"({m:>5},{n})  {elems/1e6:>6.1f}M  {rule_name:>8}  {split_us:>8.1f}  {fused_us:>8.1f}  "
-                  f"{speedup:>7.2f}x  {default_route:>14} {launcher_route:>14}")
+            print(f"({m:>5},{n})  {elems/1e6:>6.1f}M  {rule_name:>8}  {split_us:>8.1f}  {fused_med:>8.1f}  "
+                  f"{speedup:>7.2f}x  {fused_p10:>7.1f}  {fused_p90:>7.1f}  "
+                  f"{default_route:>14} {launcher_route:>14}")
 
-    print("=" * 130)
+    print("=" * 150)
 
 
 def benchmark_fused_v2_adaptive(warmup=20, repeat=100):

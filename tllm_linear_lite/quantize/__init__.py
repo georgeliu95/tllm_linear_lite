@@ -67,12 +67,13 @@ _FOUROVERSIX_QUANT_RANGE = 6.0 * 256.0  # 1536
 
 # Fused path element threshold: below this, barrier overhead > L2 reuse benefit.
 # Static (v1): 25M=0.96x, 38M=~1.1x → breakeven ~30M on B200.
-# Adaptive (v2, from benchmark_v2_adaptive_near_threshold.log):
-#   25.2M=0.98-1.02x (DefaultRoute=split), 31.5M=1.02-1.04x (DefaultRoute=fused),
-#   37.7M=1.02-1.14x (fused clear win).
-# Note: 5120*6144 = 31,457,280 = exactly 30*1024*1024 → routes to fused.
-# Single threshold for both; see cc_fuse_docs/benchmark_results_v2.txt.
-_FUSED_ELEM_THRESHOLD = 30 * 1024 * 1024
+# Adaptive (v2, post-optimization benchmark with barrier opt + L2 policy):
+#   31.5M (5120x6144): MSE 1.06x, MAE 1.06x, ABS_MAX 1.02x → all rules >= 1.00x
+#   37.7M (6144x6144): MSE 1.06x, MAE 1.08x, ABS_MAX 1.05x → all rules >= 1.00x
+#   50.3M (8192x6144): MSE 1.04x, MAE 0.96x, ABS_MAX 1.01x → MAE fails < 1.00x
+# Conservative single threshold: must guarantee fused >= 1.00x for ALL adaptive rules.
+# Set above 50.3M to exclude (8192x6144) MAE regression.
+_FUSED_ELEM_THRESHOLD = 51 * 1024 * 1024
 
 
 def resolve_quantize_path(
