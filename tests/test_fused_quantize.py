@@ -24,7 +24,7 @@ from tllm_linear_lite.quantize import (  # noqa: E402
 from tllm_linear_lite.amax.cuda_amax import cuda_prologue  # noqa: E402
 
 
-SHAPES = [(1, 6144), (128, 6144), (1024, 6144), (4096, 6144), (14400, 6144)]
+SHAPES = [(1, 6144), (128, 6144), (1024, 6144), (4096, 6144), (14400, 6144), (14400, 16384), (16384, 6144), (6144, 16384), (6144, 6144)]
 DTYPES = [torch.bfloat16, torch.float16]
 
 
