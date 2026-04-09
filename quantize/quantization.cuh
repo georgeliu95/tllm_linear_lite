@@ -1724,22 +1724,13 @@ __device__ __noinline__ void fused_phase1_amax_barrier(
     }
 
     // Grid-wide barrier: spin until global_scale is ready.
-    // Use volatile load + nanosleep backoff instead of atomicCAS to reduce
-    // global memory traffic and L2 contention while waiting.
     if (threadIdx.x == 0)
     {
         if (!isLastBlock)
         {
-            volatile int* flag = readyFlag;
-            while (*flag != 1)
-            {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-                __nanosleep(32);
-#endif
-            }
+            while (atomicCAS(readyFlag, 1, 1) != 1) { /* spin */ }
         }
     }
-    __threadfence();
     __syncthreads();
 #endif
 }

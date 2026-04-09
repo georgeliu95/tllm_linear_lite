@@ -668,14 +668,20 @@ bool invokeFusedPrologueQuantizationV2(
     // when the working set fits within the device L2 budget. This improves Phase 2
     // reload hit rate (the main benefit of fusing Phase 1 + Phase 2).
     size_t inputBytes = static_cast<size_t>(m) * n * sizeof(T);
-    static thread_local int cachedL2Size = -1;
-    if (cachedL2Size < 0)
+    struct CachedL2Info
+    {
+        int l2CacheSize = -1;
+        size_t maxWindowSize = 0;
+    };
+    static thread_local CachedL2Info cachedL2;
+    if (cachedL2.l2CacheSize < 0)
     {
         int deviceId = 0;
         cudaGetDevice(&deviceId);
         cudaDeviceProp prop;
         cudaGetDeviceProperties(&prop, deviceId);
-        cachedL2Size = prop.l2CacheSize;
+        cachedL2.l2CacheSize = prop.l2CacheSize;
+        cachedL2.maxWindowSize = static_cast<size_t>(prop.accessPolicyMaxWindowSize);
     }
 
     cudaLaunchAttribute attrs[2];
@@ -684,7 +690,11 @@ bool invokeFusedPrologueQuantizationV2(
     attrs[numAttrs].val.programmaticStreamSerializationAllowed = tensorrt_llm::common::getEnvEnablePDL();
     numAttrs++;
 
-    if (inputBytes > 0 && inputBytes <= static_cast<size_t>(cachedL2Size) && cachedL2Size > 0)
+    // Guard against both L2 size and the device's access-policy window limit.
+    size_t maxPolicyBytes = std::min(
+        static_cast<size_t>(cachedL2.l2CacheSize),
+        cachedL2.maxWindowSize > 0 ? cachedL2.maxWindowSize : static_cast<size_t>(cachedL2.l2CacheSize));
+    if (inputBytes > 0 && inputBytes <= maxPolicyBytes && cachedL2.l2CacheSize > 0)
     {
         cudaAccessPolicyWindow policyWindow = {};
         policyWindow.base_ptr = const_cast<void*>(static_cast<void const*>(input));
