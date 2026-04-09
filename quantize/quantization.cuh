@@ -1662,7 +1662,7 @@ fused_prologue_quantize_v1(
 // Fused Prologue + Quantization V2 (adaptive-capable variant)
 //
 // Identical structure to v1 but with lower occupancy for higher register budget:
-//   __launch_bounds__(512, 2) → 64 regs/thread (vs 32 in v1)
+//   __launch_bounds__(512, 3) → ~43 regs/thread (vs 32 in v1)
 //
 // Phase 1 extracted as __noinline__ device function to force register release.
 // Without this, ptxas holds Phase 1 registers (R0-R31) live across the barrier
@@ -1813,8 +1813,8 @@ __device__ __noinline__ void fused_phase2_quantize(
 //   Rule == NONE  → dispatches to cvt_warp_fp16_to_fp4_impl_opt (same as v1)
 //   Rule != NONE  → dispatches to cvt_warp_fp16_to_fp4_adaptive (16-elts/thread)
 //
-// Grid: 1D, capped at numSMs × 2. Spin-wait safe because (512, 2) guarantees
-// 2 CTAs/SM resident → all CTAs in grid are resident.
+// Grid: 1D, capped at numSMs × maxActiveBlocks. Spin-wait safe because grid
+// is capped to occupancy limit → all CTAs in grid are resident.
 
 template <BlockScaleQuantizationType quantization_type, class Type, int SF_VEC_SIZE, AdaptiveScaleRule Rule>
 __global__ void

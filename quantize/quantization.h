@@ -129,9 +129,9 @@ bool invokeFusedPrologueQuantization(
     cudaStream_t stream = 0,
     int testMaxActiveBlocks = 0);
 
-/// Fused prologue + quantization V2 (adaptive-capable): __launch_bounds__(512, 2).
+/// Fused prologue + quantization V2 (adaptive-capable): __launch_bounds__(512, 3).
 /// Template parameter Rule selects adaptive scale rule at compile time.
-/// Grid capped at numSMs × 2. Returns true if launched, false if ineligible.
+/// Grid capped at numSMs × maxActiveBlocks. Returns true if launched, false if ineligible.
 template <typename T, int SF_VEC_SIZE = 16, AdaptiveScaleRule Rule = AdaptiveScaleRule::NONE>
 bool invokeFusedPrologueQuantizationV2(
     int m, int n, T const* input,

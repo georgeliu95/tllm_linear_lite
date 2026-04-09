@@ -551,7 +551,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
         amaxScale.data_ptr<float>(), ws.readyFlag.data_ptr<int>(),                                 \
         stream, static_cast<int>(testMaxActiveBlocks))
 
-// V2 fused launch (__launch_bounds__(512, 2), 64 regs/thread, adaptive-capable).
+// V2 fused launch (__launch_bounds__(512, 3), ~43 regs/thread budget, adaptive-capable).
 #define TRY_FUSED_V2_LAUNCH(T, RULE)                                                               \
     fusedTaken = tensorrt_llm::kernels::invokeFusedPrologueQuantizationV2<                         \
         T, 16, tensorrt_llm::kernels::AdaptiveScaleRule::RULE>(                                    \

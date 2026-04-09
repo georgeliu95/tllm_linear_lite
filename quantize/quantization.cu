@@ -585,10 +585,9 @@ template bool invokeFusedPrologueQuantization<__nv_bfloat16, 16>(
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 // Fused Prologue + Quantization V2 launcher (adaptive-capable)
 //
-// Unlike v1 which uses __launch_bounds__(512, 4), v2 uses (512, 2) for 64 regs/thread.
-// Grid capped at numSMs × 2. Occupancy is checked as a debug assertion only —
-// (512, 2) guarantees the register budget, and negligible shared memory ensures
-// 2 CTAs/SM residency on SM100+.
+// Unlike v1 which uses __launch_bounds__(512, 4), v2 uses (512, 3) for ~43 regs/thread.
+// Grid capped at numSMs × 3. Occupancy is queried via cachedMaxActiveBlocks and
+// grid is capped to maxActiveBlocks * multiProcessorCount for spin-wait safety.
 
 template <typename T, int SF_VEC_SIZE, AdaptiveScaleRule Rule>
 bool invokeFusedPrologueQuantizationV2(

@@ -1,4 +1,4 @@
-"""ncu profiling script: fused adaptive vs split adaptive for optimization analysis.
+"""ncu/nsys profiling script: fused adaptive vs split adaptive for optimization analysis.
 
 Usage:
   # Full ncu profiling (all metrics):
@@ -20,13 +20,38 @@ Usage:
     smsp__warps_issue_stalled_membar.avg.pct_of_peak,\
     smsp__warps_issue_stalled_not_selected.avg.pct_of_peak,\
     gpu__time_duration.sum \
-    -- python tests/profile_fused_adaptive.py
+    -- python tests/profile_fused_adaptive.py --rule mse
 
   # Quick nsys timeline (verify PDL gap, kernel durations):
-  nsys profile --trace=cuda,nvtx python tests/profile_fused_adaptive.py
+  nsys profile --trace=cuda,nvtx python tests/profile_fused_adaptive.py --rule mse
+
+  # Profile MAE specifically (e.g. to diagnose (14400,6144) regression):
+  nsys profile --trace=cuda,nvtx python tests/profile_fused_adaptive.py --rule mae
 """
+import argparse
+import sys
+
 import torch
 import tllm_linear_lite  # noqa: F401
+
+RULE_MAP = {
+    "none": 0,
+    "mse": 1,
+    "mae": 2,
+    "abs_max": 3,
+}
+
+parser = argparse.ArgumentParser(description="Profile fused vs split adaptive quantize kernels")
+parser.add_argument(
+    "--rule", type=str, default="mse",
+    help=f"Adaptive scale rule: {', '.join(RULE_MAP.keys())} (default: mse)",
+)
+args = parser.parse_args()
+
+rule_name = args.rule.lower()
+if rule_name not in RULE_MAP:
+    print(f"Error: unknown rule '{args.rule}'. Valid rules: {', '.join(RULE_MAP.keys())}", file=sys.stderr)
+    sys.exit(1)
 
 torch.cuda.init()
 
@@ -41,11 +66,13 @@ SHAPES = [
     (14400, 6144),  # 88.5M elems, 169 MB — large, L2 exceeded
 ]
 
-RULE_INT = 1   # MSE
-QR = 1536.0
+RULE_INT = RULE_MAP[rule_name]
+QR = 6.0 * 448.0 if RULE_INT == 0 else 6.0 * 256.0
 EPS = 1e-12
 WARMUP = 5
 REPEAT = 3     # ncu replays anyway; small repeat to keep profile time reasonable
+
+print(f"Profiling rule={rule_name} (int={RULE_INT}), quant_range={QR}")
 
 
 def run_split(x):
@@ -85,4 +112,4 @@ for m, n in SHAPES:
     torch.cuda.synchronize()
     torch.cuda.nvtx.range_pop()
 
-print("Done. Use ncu or nsys to analyze the profile.")
+print(f"Done. Profiled rule={rule_name}. Use ncu or nsys to analyze the profile.")

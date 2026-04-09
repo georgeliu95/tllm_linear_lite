@@ -285,7 +285,7 @@ def test_adaptive_rule_fused_on_sm100():
     """AC-1: Each adaptive scaleRule takes the fused v2 path on SM100+.
 
     On SM100+ with NVFP4 config, adaptive rules are dispatched to the fused v2
-    kernel (__launch_bounds__(512,2)). Verifies the route flag is set and
+    kernel (__launch_bounds__(512,3)). Verifies the route flag is set and
     output matches the split reference (bit-exact via same cvt_warp function).
     """
     x = torch.randn(256, 6144, dtype=torch.bfloat16, device="cuda")
