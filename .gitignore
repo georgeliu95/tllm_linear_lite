@@ -3,3 +3,8 @@ __pycache__/
 *.nsys-rep
 *.ncu-rep
 *.txt
+.venv/
+.humanize/
+cc_fuse_docs/
+build/
+.pytest_cache/

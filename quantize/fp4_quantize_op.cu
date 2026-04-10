@@ -34,10 +34,12 @@
 
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 
 #include <cstdint>
 #include <optional>
+#include <unordered_map>
 
 #include "tllm_compat.cuh"
 #include "quantization.h"
@@ -127,7 +129,8 @@ std::tuple<at::Tensor, at::Tensor> fp4_quantize(
 
     at::Tensor scaleFP8SF = at::empty({SFSize}, self.options().dtype(SF_DTYPE));
 
-    thread_local int const mMultiProcessorCount = tensorrt_llm::common::getMultiProcessorCount();
+    int mMultiProcessorCount = 0;
+    cudaDeviceGetAttribute(&mMultiProcessorCount, cudaDevAttrMultiProcessorCount, self.get_device());
 
     auto const layout = isSfSwizzledLayout
         ? tensorrt_llm::QuantizationSFLayout::SWIZZLED
@@ -393,6 +396,267 @@ at::Tensor calculate_global_amax(
 }
 
 // ---------------------------------------------------------------------------
+// fp4_quantize_fused
+// ---------------------------------------------------------------------------
+
+/// Fused prologue + quantize: single kernel computes amax + global_scale + FP4 quantize.
+/// Returns (fp4_packed, scale_factors, [amax, global_scale]).
+/// Falls back to separate kernels if occupancy is insufficient.
+///
+/// @param self               Input tensor [*, K], fp16/bf16
+/// @param sfVecSize          Scale factor vector size (must be 16)
+/// @param sfUseUE8M0         Must be false (fused only supports NVFP4)
+/// @param isSfSwizzledLayout Scale factor layout
+/// @param scaleRule          0=static_6, 1=MSE, 2=MAE, 3=ABS_MAX
+/// @param quantRange         2688.0 for NVFP4, 1536.0 for adaptive
+/// @param eps                Floor for amax (default 1e-12)
+/// @param testMaxActiveBlocks Debug: if > 0, override occupancy check (forces fallback when 1)
+/// @param forceV2            Debug: if > 0, skip v1 and use v2 directly for static_6 (test isolation)
+std::tuple<at::Tensor, at::Tensor, at::Tensor> fp4_quantize_fused(
+    at::Tensor const& self,
+    int64_t sfVecSize,
+    bool sfUseUE8M0,
+    bool isSfSwizzledLayout,
+    int64_t scaleRule,
+    double quantRange,
+    double eps,
+    int64_t testMaxActiveBlocks,
+    int64_t forceV2)
+{
+    CHECK_TH_CUDA(self);
+    CHECK_CONTIGUOUS(self);
+
+    // Ensure CUDA context is on the input tensor's device (multi-GPU safety).
+    at::cuda::CUDAGuard device_guard(self.device());
+
+    // Eligibility check: fused path requires NVFP4 config (sfVecSize=16, no UE8M0).
+    // Both static_6 (scaleRule=0) and adaptive rules (1-3) are eligible for fused.
+    TORCH_CHECK(scaleRule >= 0 && scaleRule <= 3,
+        "Invalid scaleRule: ", scaleRule, ". Must be 0 (static_6), 1 (MSE), 2 (MAE), or 3 (ABS_MAX).");
+    bool configEligible = (sfVecSize == 16) && (!sfUseUE8M0);
+
+    auto const& inputShape = self.sizes();
+    auto const rank = inputShape.size();
+    TORCH_CHECK(rank >= 2, "Input must be >= 2D tensor.");
+
+    int64_t m = 1;
+    for (size_t i = 0; i < rank - 1; i++)
+    {
+        m *= inputShape[i];
+    }
+    auto const k = inputShape[rank - 1];
+    TORCH_CHECK(k % sfVecSize == 0, "Last dimension must be divisible by sfVecSize");
+
+    // Output tensors
+    std::vector<int64_t> outputShape(inputShape.begin(), inputShape.end());
+    outputShape[rank - 1] = k / 2;
+    at::Tensor valueE2M1 = at::empty(outputShape, self.options().dtype(FLOAT4_E2M1X2));
+
+    auto const layout = isSfSwizzledLayout
+        ? tensorrt_llm::QuantizationSFLayout::SWIZZLED
+        : tensorrt_llm::QuantizationSFLayout::LINEAR;
+
+    int64_t SFSize = isSfSwizzledLayout
+        ? tensorrt_llm::computeSwizzledLayoutSFSize(m, k / sfVecSize)
+        : tensorrt_llm::computeLinearLayoutSFSize(m, k / sfVecSize);
+    at::Tensor scaleFP8SF = at::empty({SFSize}, self.options().dtype(SF_DTYPE));
+
+    // Output: [amax, global_scale]
+    at::Tensor amaxScale = at::empty({2}, self.options().dtype(torch::kFloat32));
+
+    // Per-device SM count (not a single thread_local scalar).
+    int mMultiProcessorCount = 0;
+    cudaDeviceGetAttribute(&mMultiProcessorCount, cudaDevAttrMultiProcessorCount, self.get_device());
+    auto stream = at::cuda::getCurrentCUDAStream(self.get_device()).stream();
+
+    // Workspace: cached per (device, stream) to avoid repeated CUDA allocations.
+    // Keying by stream prevents concurrent multi-stream races on the same
+    // barrier/control buffers. Within a single stream, calls are serialized
+    // by CUDA stream ordering, so reuse is safe.
+    int numBlocksForM = isSfSwizzledLayout ? PadUpFn(m, 128) : static_cast<int>(m);
+    // v1/v2 grid: 1D
+    int blockX = std::min(static_cast<int>(k / 16), 512);
+    int numBlocksPerSM = std::max(1, 2048 / blockX);
+    int gridX_v12 = std::min(numBlocksForM, mMultiProcessorCount * numBlocksPerSM);
+    // v3 grid: 2D (rows × column tiles), workspace needs gridX * gridY entries
+    int blockX_v3 = std::min(static_cast<int>(k / 8), 512);
+    int numColsForSf_v3 = isSfSwizzledLayout ? PadUpFn(static_cast<int>(k), 4 * static_cast<int>(sfVecSize)) : static_cast<int>(k);
+    int numColTiles_v3 = (numColsForSf_v3 / 8 + blockX_v3 - 1) / blockX_v3;
+    int gridX_v3 = std::min(numBlocksForM, mMultiProcessorCount * 3 / numColTiles_v3) * numColTiles_v3;
+    int gridX = std::max(gridX_v12, gridX_v3);
+
+    struct FusedWorkspace {
+        at::Tensor blockMaxBuf;
+        at::Tensor retirementCount;  // self-resetting: last block resets to 0 in barrier
+        int capacity = 0;
+    };
+    // Key: (device_index, stream_raw_ptr). Using a struct avoids bit-aliasing
+    // that would occur with bitwise-OR of device into stream pointer.
+    struct WsKey {
+        int device;
+        uintptr_t stream;
+        bool operator==(WsKey const& o) const { return device == o.device && stream == o.stream; }
+    };
+    struct WsKeyHash {
+        size_t operator()(WsKey const& k) const {
+            return std::hash<int>()(k.device) ^ (std::hash<uintptr_t>()(k.stream) << 1);
+        }
+    };
+    // Thread-local prevents cross-thread aliasing.
+    // Bounded to kMaxWsCacheEntries to avoid leaking memory from short-lived streams.
+    static constexpr size_t kMaxWsCacheEntries = 32;
+    thread_local std::unordered_map<WsKey, FusedWorkspace, WsKeyHash> ws_cache;
+
+    int currentDevice = self.get_device();
+    WsKey wsKey{currentDevice, reinterpret_cast<uintptr_t>(stream)};
+
+    // Evict oldest entries if cache is too large (prevents memory leak from
+    // short-lived streams).
+    if (ws_cache.size() >= kMaxWsCacheEntries && ws_cache.find(wsKey) == ws_cache.end())
+    {
+        ws_cache.erase(ws_cache.begin());
+    }
+
+    auto& ws = ws_cache[wsKey];
+
+    if (ws.capacity < gridX)
+    {
+        auto opts = at::TensorOptions().device(self.device()).dtype(torch::kFloat32);
+        ws.blockMaxBuf = at::empty({gridX}, opts);
+        // Zero-init on first allocation only; the kernel self-resets retirementCount
+        // to 0 in the last-block barrier path, so no per-launch memset is needed.
+        ws.retirementCount = at::zeros({1}, opts.dtype(torch::kInt32));
+        ws.capacity = gridX;
+    }
+
+    bool fusedTaken = false;
+
+    if (configEligible)
+    {
+
+// V1 fused launch (static_6 only, __launch_bounds__(512, 4), higher occupancy).
+#define TRY_FUSED_V1_LAUNCH(T)                                                                     \
+    fusedTaken = tensorrt_llm::kernels::invokeFusedPrologueQuantization<T, 16>(                    \
+        m, k, reinterpret_cast<T const*>(self.data_ptr()),                                         \
+        static_cast<float>(quantRange), static_cast<float>(eps),                                   \
+        reinterpret_cast<int64_t*>(valueE2M1.data_ptr()),                                          \
+        reinterpret_cast<int32_t*>(scaleFP8SF.data_ptr()),                                         \
+        sfUseUE8M0, layout, mMultiProcessorCount,                                                  \
+        ws.blockMaxBuf.data_ptr<float>(), ws.retirementCount.data_ptr<int>(),                      \
+        amaxScale.data_ptr<float>(),                                                               \
+        stream, static_cast<int>(testMaxActiveBlocks))
+
+// V2 fused launch (__launch_bounds__(512, 3), ~43 regs/thread budget, adaptive-capable).
+#define TRY_FUSED_V2_LAUNCH(T, RULE)                                                               \
+    fusedTaken = tensorrt_llm::kernels::invokeFusedPrologueQuantizationV2<                         \
+        T, 16, tensorrt_llm::kernels::AdaptiveScaleRule::RULE>(                                    \
+        m, k, reinterpret_cast<T const*>(self.data_ptr()),                                         \
+        static_cast<float>(quantRange), static_cast<float>(eps),                                   \
+        reinterpret_cast<int64_t*>(valueE2M1.data_ptr()),                                          \
+        reinterpret_cast<int32_t*>(scaleFP8SF.data_ptr()),                                         \
+        layout, mMultiProcessorCount,                                                              \
+        ws.blockMaxBuf.data_ptr<float>(), ws.retirementCount.data_ptr<int>(),                      \
+        amaxScale.data_ptr<float>(),                                                               \
+        stream, static_cast<int>(testMaxActiveBlocks))
+
+// Dispatch macro: tries v1 for static_6, v2 for adaptive rules.
+// forceV2 > 0 skips v1 and goes directly to v2 NONE (test isolation for AC-2).
+#define FUSED_DISPATCH(T)                                                                          \
+    do {                                                                                           \
+        if (scaleRule == 0)                                                                        \
+        {                                                                                          \
+            if (forceV2 == 0)                                                                      \
+            {                                                                                      \
+                /* Static_6: try v1 first (higher occupancy) */                                    \
+                TRY_FUSED_V1_LAUNCH(T);                                                           \
+            }                                                                                      \
+            if (!fusedTaken)                                                                       \
+            {                                                                                      \
+                /* V1 skipped or occupancy gate failed — use v2 NONE */                            \
+                TRY_FUSED_V2_LAUNCH(T, NONE);                                                     \
+            }                                                                                      \
+        }                                                                                          \
+        else if (scaleRule == 1) {                                                                 \
+            TRY_FUSED_V2_LAUNCH(T, MSE);                                                          \
+        }                                                                                          \
+        else if (scaleRule == 2) {                                                                 \
+            TRY_FUSED_V2_LAUNCH(T, MAE);                                                          \
+        }                                                                                          \
+        else if (scaleRule == 3) {                                                                 \
+            TRY_FUSED_V2_LAUNCH(T, ABS_MAX);                                                      \
+        }                                                                                          \
+    } while (0)
+
+    if (self.scalar_type() == at::ScalarType::Half)
+    {
+        FUSED_DISPATCH(half);
+    }
+    else if (self.scalar_type() == at::ScalarType::BFloat16)
+    {
+#ifdef ENABLE_BF16
+        FUSED_DISPATCH(__nv_bfloat16);
+#else
+        TORCH_CHECK(false, "BFloat16 support not enabled at build time.");
+#endif
+    }
+    else
+    {
+        TORCH_CHECK(false, "fp4_quantize_fused only supports fp16/bf16 input.");
+    }
+
+#undef TRY_FUSED_V1_LAUNCH
+#undef TRY_FUSED_V2_LAUNCH
+#undef FUSED_DISPATCH
+
+    } // end if (configEligible)
+
+    if (!fusedTaken)
+    {
+        // Fallback: use per-stream workspace for amax, then separate quantize.
+        // Avoids the static-buffer calculate_global_amax to prevent multi-stream races.
+        int fallbackGridX = std::min(static_cast<int>(m), mMultiProcessorCount * 4);
+        if (ws.capacity < fallbackGridX)
+        {
+            auto opts = at::TensorOptions().device(self.device()).dtype(torch::kFloat32);
+            ws.blockMaxBuf = at::empty({fallbackGridX}, opts);
+            // Zero-init on first allocation; computeGlobalAmaxKernel self-resets.
+            ws.retirementCount = at::zeros({1}, opts.dtype(torch::kInt32));
+            ws.capacity = fallbackGridX;
+        }
+
+        if (self.scalar_type() == at::ScalarType::Half)
+        {
+            tensorrt_llm::kernels::computeGlobalAmax<half>(
+                m, k, reinterpret_cast<half const*>(self.data_ptr()),
+                ws.blockMaxBuf.data_ptr<float>(), amaxScale.data_ptr<float>(),
+                ws.retirementCount.data_ptr<int>(),
+                static_cast<float>(quantRange), static_cast<float>(eps),
+                mMultiProcessorCount, stream);
+        }
+        else if (self.scalar_type() == at::ScalarType::BFloat16)
+        {
+#ifdef ENABLE_BF16
+            tensorrt_llm::kernels::computeGlobalAmax<__nv_bfloat16>(
+                m, k, reinterpret_cast<__nv_bfloat16 const*>(self.data_ptr()),
+                ws.blockMaxBuf.data_ptr<float>(), amaxScale.data_ptr<float>(),
+                ws.retirementCount.data_ptr<int>(),
+                static_cast<float>(quantRange), static_cast<float>(eps),
+                mMultiProcessorCount, stream);
+#endif
+        }
+
+        // amaxScale[1] now contains global_scale = quantRange / amax
+        at::Tensor globalScaleTensor = amaxScale.slice(0, 1, 2);  // view of slot [1]
+
+        auto [packedFallback, sfFallback] = fp4_quantize(
+            self, globalScaleTensor, sfVecSize, sfUseUE8M0, isSfSwizzledLayout, 1, scaleRule);
+        return {packedFallback, sfFallback, amaxScale};
+    }
+
+    return {valueE2M1, scaleFP8SF, amaxScale};
+}
+
+// ---------------------------------------------------------------------------
 // Op registration
 // ---------------------------------------------------------------------------
 
@@ -404,6 +668,11 @@ TORCH_LIBRARY_FRAGMENT(tllm_linear_lite, m)
         "int kernelVersion=1, int scaleRule=0) -> (Tensor, Tensor)");
     m.def("calculate_nvfp4_global_scale(Tensor input, Tensor? tokensPerBatch) -> Tensor");
     m.def("calculate_global_amax(Tensor input, float quantRange=0.0, float eps=1e-12) -> Tensor");
+    m.def(
+        "fp4_quantize_fused(Tensor input, int sfVecSize, "
+        "bool sfUseUE8M0=False, bool isSfSwizzledLayout=True, "
+        "int scaleRule=0, float quantRange=2688.0, float eps=1e-12, "
+        "int testMaxActiveBlocks=0, int forceV2=0) -> (Tensor, Tensor, Tensor)");
 }
 
 TORCH_LIBRARY_IMPL(tllm_linear_lite, CUDA, m)
@@ -411,4 +680,5 @@ TORCH_LIBRARY_IMPL(tllm_linear_lite, CUDA, m)
     m.impl("fp4_quantize", &fp4_quantize);
     m.impl("calculate_nvfp4_global_scale", &calculate_nvfp4_global_scale);
     m.impl("calculate_global_amax", &calculate_global_amax);
+    m.impl("fp4_quantize_fused", &fp4_quantize_fused);
 }

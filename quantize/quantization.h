@@ -83,6 +83,9 @@
 namespace kernels
 {
 
+// Adaptive scale rule for 4/6 block quantization.
+enum class AdaptiveScaleRule { NONE = 0, MSE = 1, MAE = 2, ABS_MAX = 3 };
+
 template <typename T, int SF_VEC_SIZE = 16>
 void invokeFP4Quantization(int b, int m, int n, T const* input, float const* globalScale, int64_t* output,
     int32_t* SFOuput, bool useUE8M0, QuantizationSFLayout layout, int multiProcessorCount, cudaStream_t stream = 0,
@@ -111,6 +114,36 @@ void computeGlobalAmax(int m, int n, T const* input,
     float quantRange, float eps,
     int multiProcessorCount, cudaStream_t stream = 0);
 
+/// Fused prologue + quantization: single kernel computes amax → global_scale → FP4 quantize.
+/// Returns true if the fused path was taken, false if it fell back to separate kernels.
+/// Workspace (blockMaxBuf, retirementCount, globalScaleOut) must be pre-allocated.
+/// retirementCount must be 0 on first call (self-resetting via last-block barrier).
+template <typename T, int SF_VEC_SIZE = 16>
+bool invokeFusedPrologueQuantization(
+    int m, int n, T const* input,
+    float quantRange, float eps,
+    int64_t* output, int32_t* SFOutput,
+    bool useUE8M0, QuantizationSFLayout layout,
+    int multiProcessorCount,
+    float* blockMaxBuf, int* retirementCount, float* globalScaleOut,
+    cudaStream_t stream = 0,
+    int testMaxActiveBlocks = 0);
+
+/// Fused prologue + quantization V2 (adaptive-capable): __launch_bounds__(512, 3).
+/// Template parameter Rule selects adaptive scale rule at compile time.
+/// Grid capped at numSMs × maxActiveBlocks. Returns true if launched, false if ineligible.
+/// retirementCount must be 0 on first call (self-resetting via last-block barrier).
+template <typename T, int SF_VEC_SIZE = 16, AdaptiveScaleRule Rule = AdaptiveScaleRule::NONE>
+bool invokeFusedPrologueQuantizationV2(
+    int m, int n, T const* input,
+    float quantRange, float eps,
+    int64_t* output, int32_t* SFOutput,
+    QuantizationSFLayout layout,
+    int multiProcessorCount,
+    float* blockMaxBuf, int* retirementCount, float* globalScaleOut,
+    cudaStream_t stream = 0,
+    int testMaxActiveBlocks = 0);
+
 } // namespace kernels
- 
+
  TRTLLM_NAMESPACE_END

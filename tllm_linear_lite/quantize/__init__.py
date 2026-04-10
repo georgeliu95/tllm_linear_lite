@@ -65,7 +65,6 @@ _TLLM_QUANT_RANGE = 6.0 * 448.0  # 2688
 # FourOverSix adaptive: max_e2m1=6, max_e4m3=256 → encode_scale = 1536/amax
 _FOUROVERSIX_QUANT_RANGE = 6.0 * 256.0  # 1536
 
-
 def fp4_quantize(
     x: torch.Tensor,
     *,
@@ -145,8 +144,47 @@ def calculate_nvfp4_global_scale(
     return torch.ops.tllm_linear_lite.calculate_nvfp4_global_scale(x, tokens_per_batch)
 
 
+def fp4_quantize_with_amax(
+    x: torch.Tensor,
+    *,
+    scale_rule: str = "static_6",
+    swizzled: bool = True,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    FP4 quantize with fused amax computation.
+
+    Returns (packed_fp4, scale_factors, amax, global_scale).
+    Uses a single fused CUDA kernel: v1 for static_6, v2 for adaptive rules.
+
+    Args:
+        x: Input tensor (2D, bfloat16 or float16, CUDA).
+        scale_rule: Block scale selection rule. Supports "static_6", "mse",
+            "mae", "abs_max". Adaptive rules use fused v2 kernel.
+        swizzled: Scale factor layout.
+
+    Returns:
+        Tuple of (packed_fp4, scale_factors, amax, global_scale).
+        amax and global_scale are scalar float32 CUDA tensors (no sync).
+    """
+    scale_rule_int = _SCALE_RULE_MAP.get(scale_rule)
+    if scale_rule_int is None:
+        raise ValueError(
+            f"Unknown scale_rule: {scale_rule!r}. "
+            f"Choose from {list(_SCALE_RULE_MAP.keys())}."
+        )
+
+    is_adaptive = scale_rule_int != 0
+    quant_range = _FOUROVERSIX_QUANT_RANGE if is_adaptive else _TLLM_QUANT_RANGE
+
+    packed, sf, amax_scale = torch.ops.tllm_linear_lite.fp4_quantize_fused(
+        x, 16, False, swizzled, scale_rule_int, quant_range, 1e-12, 0,
+    )
+    return (packed, sf, amax_scale[0], amax_scale[1])
+
+
 __all__ = [
     "FOUROVERSIX_AVAILABLE",
     "fp4_quantize",
+    "fp4_quantize_with_amax",
     "calculate_nvfp4_global_scale",
 ]

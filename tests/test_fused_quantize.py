@@ -1,0 +1,746 @@
+"""
+test_fused_quantize.py — Tests for the fused prologue + FP4 quantization kernel.
+
+Covers:
+  - Bit-exact FP4/SF output match vs separate prologue + quantize
+  - amax/global_scale correctness and boundary cases
+  - Stress test (repeated calls, no deadlock)
+  - Occupancy gate fallback via testMaxActiveBlocks
+  - Multi-stream correctness (fused and fallback paths)
+  - Backward compatibility of fp4_quantize()
+"""
+
+import torch
+import pytest
+
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA not available"
+)
+
+import tllm_linear_lite  # noqa: F401, E402
+from tllm_linear_lite.quantize import (  # noqa: E402
+    fp4_quantize, fp4_quantize_with_amax,
+)
+from tllm_linear_lite.amax.cuda_amax import cuda_prologue  # noqa: E402
+
+
+SHAPES = [(1, 6144), (128, 6144), (1024, 6144), (4096, 6144), (14400, 6144), (14400, 16384), (16384, 6144), (6144, 16384), (6144, 6144)]
+DTYPES = [torch.bfloat16, torch.float16]
+
+
+@pytest.mark.parametrize("dtype", DTYPES, ids=["bf16", "fp16"])
+@pytest.mark.parametrize("shape", SHAPES, ids=[f"{m}x{n}" for m, n in SHAPES])
+def test_bitexact_fp4_and_sf(shape, dtype):
+    """AC-1, AC-2: Fused output must be bit-exact vs cuda_prologue + fp4_quantize."""
+    m, n = shape
+    x = torch.randn(m, n, dtype=dtype, device="cuda")
+
+    # Reference: separate prologue + quantize
+    amax_ref, gs_ref = cuda_prologue(x, quant_range=2688.0)
+    packed_ref, sf_ref = fp4_quantize(x, global_scale=gs_ref.unsqueeze(0))
+
+    # Fused path
+    packed_fused, sf_fused, amax_fused, gs_fused = fp4_quantize_with_amax(x)
+
+    assert torch.equal(packed_ref, packed_fused), f"FP4 mismatch at shape {shape}, {dtype}"
+    assert torch.equal(sf_ref, sf_fused), f"SF mismatch at shape {shape}, {dtype}"
+    assert torch.equal(amax_ref, amax_fused), f"amax mismatch at shape {shape}, {dtype}"
+
+
+def test_zero_input_eps_clamp():
+    """AC-3: All-zero input should trigger eps clamping."""
+    x = torch.zeros(128, 6144, dtype=torch.bfloat16, device="cuda")
+    _, _, amax, gs = fp4_quantize_with_amax(x)
+
+    assert amax.item() > 0, "amax should be > 0 (eps-clamped)"
+    assert not torch.isinf(gs), "global_scale should not be inf"
+    assert amax.item() == pytest.approx(1e-12, abs=1e-20)
+
+
+def test_extreme_value():
+    """AC-3: Extreme input value handled correctly."""
+    x = torch.randn(128, 6144, dtype=torch.bfloat16, device="cuda")
+    x[0, 0] = 10000.0
+    _, _, amax, gs = fp4_quantize_with_amax(x)
+
+    assert amax.item() >= 9984.0  # bf16 rounds 10000 to 9984
+    assert gs.item() > 0
+
+
+def test_stress_no_deadlock():
+    """AC-4: 1000 consecutive calls without deadlock."""
+    x = torch.randn(1024, 6144, dtype=torch.bfloat16, device="cuda")
+    for _ in range(1000):
+        torch.ops.tllm_linear_lite.fp4_quantize_fused(
+            x, 16, False, True, 0, 2688.0, 1e-12, 0
+        )
+    torch.cuda.synchronize()
+
+
+def test_fallback_via_test_param():
+    """AC-6: testMaxActiveBlocks=1 forces fallback, results still correct."""
+    x = torch.randn(256, 6144, dtype=torch.bfloat16, device="cuda")
+
+    # Force fallback
+    packed_fb, sf_fb, amax_fb = torch.ops.tllm_linear_lite.fp4_quantize_fused(
+        x, 16, False, True, 0, 2688.0, 1e-12, 1
+    )
+
+    # Reference
+    amax_ref, gs_ref = cuda_prologue(x, quant_range=2688.0)
+    packed_ref, sf_ref = fp4_quantize(x, global_scale=gs_ref.unsqueeze(0))
+
+    assert torch.equal(packed_fb, packed_ref), "Fallback FP4 mismatch"
+    assert torch.equal(sf_fb, sf_ref), "Fallback SF mismatch"
+
+
+def test_multistream_fused():
+    """AC-7: Concurrent fused calls on different streams with distinct inputs."""
+    # Distinct inputs per stream to detect cross-stream workspace aliasing.
+    x1 = torch.randn(1024, 6144, dtype=torch.bfloat16, device="cuda")
+    x2 = torch.randn(1024, 6144, dtype=torch.bfloat16, device="cuda")
+    s1 = torch.cuda.Stream()
+    s2 = torch.cuda.Stream()
+
+    with torch.cuda.stream(s1):
+        for _ in range(50):
+            p1, sf1, a1, g1 = fp4_quantize_with_amax(x1)
+
+    with torch.cuda.stream(s2):
+        for _ in range(50):
+            p2, sf2, a2, g2 = fp4_quantize_with_amax(x2)
+
+    s1.synchronize()
+    s2.synchronize()
+
+    # Each stream's result must match its own reference.
+    amax_ref1, gs_ref1 = cuda_prologue(x1, quant_range=2688.0)
+    packed_ref1, sf_ref1 = fp4_quantize(x1, global_scale=gs_ref1.unsqueeze(0))
+    amax_ref2, gs_ref2 = cuda_prologue(x2, quant_range=2688.0)
+    packed_ref2, sf_ref2 = fp4_quantize(x2, global_scale=gs_ref2.unsqueeze(0))
+
+    assert torch.equal(p1, packed_ref1), "Stream 1 FP4 mismatch"
+    assert torch.equal(sf1, sf_ref1), "Stream 1 SF mismatch"
+    assert torch.equal(p2, packed_ref2), "Stream 2 FP4 mismatch"
+    assert torch.equal(sf2, sf_ref2), "Stream 2 SF mismatch"
+    # Verify the two inputs actually produce different outputs (sanity check).
+    assert not torch.equal(p1, p2), "Distinct inputs should produce distinct outputs"
+
+
+def test_multistream_fallback():
+    """AC-7: Concurrent fallback calls on different streams with distinct inputs."""
+    x1 = torch.randn(1024, 6144, dtype=torch.bfloat16, device="cuda")
+    x2 = torch.randn(1024, 6144, dtype=torch.bfloat16, device="cuda")
+    s1 = torch.cuda.Stream()
+    s2 = torch.cuda.Stream()
+
+    with torch.cuda.stream(s1):
+        for _ in range(50):
+            p1, sf1, _ = torch.ops.tllm_linear_lite.fp4_quantize_fused(
+                x1, 16, False, True, 0, 2688.0, 1e-12, 1)
+
+    with torch.cuda.stream(s2):
+        for _ in range(50):
+            p2, sf2, _ = torch.ops.tllm_linear_lite.fp4_quantize_fused(
+                x2, 16, False, True, 0, 2688.0, 1e-12, 1)
+
+    s1.synchronize()
+    s2.synchronize()
+
+    amax_ref1, gs_ref1 = cuda_prologue(x1, quant_range=2688.0)
+    packed_ref1, sf_ref1 = fp4_quantize(x1, global_scale=gs_ref1.unsqueeze(0))
+    amax_ref2, gs_ref2 = cuda_prologue(x2, quant_range=2688.0)
+    packed_ref2, sf_ref2 = fp4_quantize(x2, global_scale=gs_ref2.unsqueeze(0))
+
+    assert torch.equal(p1, packed_ref1), "Fallback stream 1 FP4 mismatch"
+    assert torch.equal(sf1, sf_ref1), "Fallback stream 1 SF mismatch"
+    assert torch.equal(p2, packed_ref2), "Fallback stream 2 FP4 mismatch"
+    assert torch.equal(sf2, sf_ref2), "Fallback stream 2 SF mismatch"
+    assert not torch.equal(p1, p2), "Distinct inputs should produce distinct outputs"
+
+
+def test_backward_compat_fp4_quantize():
+    """AC-1: Existing fp4_quantize() API unchanged and works."""
+    x = torch.randn(256, 6144, dtype=torch.bfloat16, device="cuda")
+    packed, sf = fp4_quantize(x, scale_rule="static_6")
+    assert packed.shape == (256, 3072)
+    assert sf.ndim == 1
+
+
+def test_scale_rule_invalid():
+    """fp4_quantize_with_amax rejects unknown scale rules."""
+    x = torch.randn(128, 6144, dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(ValueError, match="Unknown scale_rule"):
+        fp4_quantize_with_amax(x, scale_rule="invalid_rule")
+
+
+def test_unsupported_mxfp4_fallback_correctness():
+    """MXFP4 config (sfVecSize=32, sfUseUE8M0=True) output matches direct split."""
+    x = torch.randn(256, 6144, dtype=torch.bfloat16, device="cuda")
+    packed, sf, info = torch.ops.tllm_linear_lite.fp4_quantize_fused(
+        x, 32, True, True, 0, 2688.0, 1e-12, 0)
+    packed_ref, sf_ref = torch.ops.tllm_linear_lite.fp4_quantize(
+        x, None, 32, True, True, 1, 0)
+    assert torch.equal(packed, packed_ref), "Fallback output should match direct split"
+    assert torch.equal(sf, sf_ref), "Fallback SF should match direct split"
+
+
+# ---------------------------------------------------------------------------
+# Negative tests from original plan (AC-1, AC-2, task6)
+# ---------------------------------------------------------------------------
+
+def test_corrupted_global_scale_produces_different_output():
+    """AC-1 negative: corrupted global_scale must produce different FP4 output."""
+    x = torch.randn(256, 6144, dtype=torch.bfloat16, device="cuda")
+    # Normal
+    packed_normal, sf_normal = fp4_quantize(x, scale_rule="static_6")
+    # Corrupted scale (10x off)
+    gs_bad = torch.tensor(50.0, dtype=torch.float32, device="cuda")
+    packed_bad, sf_bad = fp4_quantize(x, global_scale=gs_bad)
+    assert not torch.equal(packed_normal, packed_bad), "Different scale should produce different output"
+
+
+def test_wrong_quantrange_produces_different_output():
+    """AC-1 negative: wrong quantRange produces different FP4 output and SF."""
+    x = torch.randn(256, 6144, dtype=torch.bfloat16, device="cuda")
+    # Fused with correct quantRange (2688)
+    p1, s1, _ = torch.ops.tllm_linear_lite.fp4_quantize_fused(
+        x, 16, False, True, 0, 2688.0, 1e-12, 0)
+    # Fused with wrong quantRange (1536, adaptive range)
+    p2, s2, _ = torch.ops.tllm_linear_lite.fp4_quantize_fused(
+        x, 16, False, True, 0, 1536.0, 1e-12, 0)
+    assert not torch.equal(p1, p2), "Different quantRange must produce different FP4 output"
+    assert not torch.equal(s1, s2), "Different quantRange must produce different SF"
+
+
+def test_sf_validity_on_zero_input():
+    """AC-2 negative: zero input produces eps-clamped SF, not zero/NaN."""
+    x = torch.zeros(128, 6144, dtype=torch.bfloat16, device="cuda")
+    packed, sf, info = torch.ops.tllm_linear_lite.fp4_quantize_fused(
+        x, 16, False, True, 0, 2688.0, 1e-12, 0)
+    # SF should not contain NaN
+    assert not torch.any(torch.isnan(sf.float())), "SF must not contain NaN"
+    # amax should be eps-clamped
+    assert info[0].item() > 0, "amax must be > 0 for zero input (eps clamped)"
+
+
+def test_sf_extreme_value_no_overflow():
+    """AC-2 negative: Single extreme element in minimum valid tensor produces valid SF."""
+    # Minimum valid quantizable shape: 1 row, 256 columns (kernel requires n%256==0).
+    x = torch.zeros(1, 256, dtype=torch.bfloat16, device="cuda")
+    x[0, 0] = 10000.0  # single extreme element, rest zero
+    # Fused path
+    p_fused, sf_fused, info = torch.ops.tllm_linear_lite.fp4_quantize_fused(
+        x, 16, False, True, 0, 2688.0, 1e-12, 0)
+    # Split reference
+    amax_ref, gs_ref = cuda_prologue(x, quant_range=2688.0)
+    p_ref, sf_ref = fp4_quantize(x, global_scale=gs_ref.unsqueeze(0))
+    # SF must match split reference (bit-exact).
+    assert torch.equal(sf_fused, sf_ref), "SF must match split for extreme input"
+    # SF must not contain NaN or invalid values.
+    assert not torch.any(torch.isnan(sf_fused.float())), "SF must not contain NaN"
+    # FP4 packed output must match.
+    assert torch.equal(p_fused, p_ref), "FP4 output must match for extreme input"
+
+
+def test_negative_only_abs_correctness():
+    """AC-3 negative: negative-only input produces same amax as positive-only."""
+    x_pos = torch.rand(256, 6144, dtype=torch.bfloat16, device="cuda") + 0.1
+    x_neg = -x_pos
+    _, _, info_pos = torch.ops.tllm_linear_lite.fp4_quantize_fused(
+        x_pos, 16, False, True, 0, 2688.0, 1e-12, 0)
+    _, _, info_neg = torch.ops.tllm_linear_lite.fp4_quantize_fused(
+        x_neg, 16, False, True, 0, 2688.0, 1e-12, 0)
+    assert info_pos[0].item() == pytest.approx(info_neg[0].item(), rel=1e-6), \
+        "Positive and negative inputs of same magnitude should have same amax"
+
+
+# ---------------------------------------------------------------------------
+# Stress tests from original plan (AC-4, task6)
+# ---------------------------------------------------------------------------
+
+def test_stress_all_shapes():
+    """AC-4: 1000 calls across all 5 target shapes."""
+    for m, n in SHAPES:
+        x = torch.randn(m, n, dtype=torch.bfloat16, device="cuda")
+        for _ in range(200):  # 200 per shape x 5 shapes = 1000 total
+            torch.ops.tllm_linear_lite.fp4_quantize_fused(
+                x, 16, False, True, 0, 2688.0, 1e-12, 0)
+    torch.cuda.synchronize()
+
+
+def test_stress_alternating_shapes():
+    """AC-4: 100 calls with alternating shapes (workspace reallocation)."""
+    tensors = {(m, n): torch.randn(m, n, dtype=torch.bfloat16, device="cuda")
+               for m, n in SHAPES}
+    for i in range(100):
+        m, n = SHAPES[i % len(SHAPES)]
+        torch.ops.tllm_linear_lite.fp4_quantize_fused(
+            tensors[(m, n)], 16, False, True, 0, 2688.0, 1e-12, 0)
+    torch.cuda.synchronize()
+
+
+def _time_fn(fn, warmup=20, repeat=100, return_stats=False):
+    """Time a callable using CUDA events.
+
+    Returns median time in microseconds. If return_stats=True, returns
+    (median, p10, p90) tuple. Automatically reruns at 500 repeats if
+    p90/p10 spread exceeds 15% (measurement protocol compliance).
+    """
+    for _ in range(warmup):
+        fn()
+    torch.cuda.synchronize()
+
+    def _measure(n):
+        starts = [torch.cuda.Event(enable_timing=True) for _ in range(n)]
+        ends = [torch.cuda.Event(enable_timing=True) for _ in range(n)]
+        for i in range(n):
+            starts[i].record()
+            fn()
+            ends[i].record()
+        torch.cuda.synchronize()
+        return sorted(s.elapsed_time(e) * 1000 for s, e in zip(starts, ends))
+
+    times = _measure(repeat)
+    median = times[len(times) // 2]
+    p10 = times[len(times) // 10]
+    p90 = times[int(len(times) * 0.9)]
+
+    # Variance protocol: rerun at 500 reps if p90/p10 spread > 15%
+    if p10 > 0 and (p90 / p10 - 1.0) > 0.15:
+        times = _measure(500)
+        median = times[250]
+        p10 = times[50]
+        p90 = times[450]
+
+    if return_stats:
+        return median, p10, p90
+    return median
+
+
+def _get_peak_bw():
+    """Return peak device memory bandwidth in TB/s."""
+    props = torch.cuda.get_device_properties(0)
+    # memory_clock_rate in kHz, bus_width in bits
+    return 2.0 * props.memory_clock_rate * (props.memory_bus_width / 8) / 1e9
+
+
+def benchmark_fused_vs_split(warmup=20, repeat=100):
+    """Benchmark fused vs split raw-op for all plan shapes with BW/MBU."""
+    peak_bw = _get_peak_bw()
+    print("=" * 100)
+    print(f"Fused vs Split Benchmark (raw C++ op, bf16, peak BW={peak_bw:.2f} TB/s)")
+    print("=" * 100)
+    header = (f"{'Shape':>15} {'Split(us)':>10} {'Fused(us)':>10} "
+              f"{'Speedup':>8} {'Split BW':>10} {'Fused BW':>10} "
+              f"{'Split MBU':>10} {'Fused MBU':>10}")
+    print(header)
+    print("-" * 100)
+
+    for m, n in SHAPES:
+        x = torch.randn(m, n, dtype=torch.bfloat16, device="cuda")
+
+        # Byte model: input (bf16) + FP4 output (half input) + SF output (1 byte per 16 elems)
+        # Same convention as tests/test_quantize.py:705-709
+        input_bytes = m * n * 2
+        fp4_bytes = m * n // 2  # 2 values per byte
+        sf_bytes = m * (n // 16)  # 1 SF per 16 elements
+        total_bytes = input_bytes + fp4_bytes + sf_bytes
+
+        def split_fn():
+            buf = torch.ops.tllm_linear_lite.calculate_global_amax(x, 2688.0, 1e-12)
+            torch.ops.tllm_linear_lite.fp4_quantize(x, buf[1:2], 16, False, True, 1, 0)
+
+        def fused_fn():
+            torch.ops.tllm_linear_lite.fp4_quantize_fused(x, 16, False, True, 0, 2688.0, 1e-12, 0)
+
+        split_us = _time_fn(split_fn, warmup, repeat)
+        fused_us = _time_fn(fused_fn, warmup, repeat)
+        speedup = split_us / fused_us
+
+        split_bw = total_bytes / split_us / 1e6  # TB/s
+        fused_bw = total_bytes / fused_us / 1e6
+        split_mbu = split_bw / peak_bw * 100 if peak_bw > 0 else 0
+        fused_mbu = fused_bw / peak_bw * 100 if peak_bw > 0 else 0
+
+        print(f"({m:>5},{n})  {split_us:>8.1f}  {fused_us:>8.1f}  "
+              f"{speedup:>7.2f}x  {split_bw:>8.2f}  {fused_bw:>8.2f}  "
+              f"{split_mbu:>8.1f}%  {fused_mbu:>8.1f}%")
+
+    print("=" * 100)
+
+
+# ---------------------------------------------------------------------------
+# V2 Fused Kernel Tests (adaptive support)
+# ---------------------------------------------------------------------------
+
+ADAPTIVE_RULES = ["mse", "mae", "abs_max"]
+ADAPTIVE_RULE_INTS = [1, 2, 3]
+
+
+@pytest.mark.parametrize("dtype", DTYPES, ids=["bf16", "fp16"])
+@pytest.mark.parametrize("shape", SHAPES, ids=[f"{m}x{n}" for m, n in SHAPES])
+@pytest.mark.parametrize("rule", ADAPTIVE_RULES)
+def test_bitexact_adaptive_fused(shape, dtype, rule):
+    """AC-1: Fused v2 adaptive output is bit-exact vs split-path for all combos."""
+    m, n = shape
+    x = torch.randn(m, n, dtype=dtype, device="cuda")
+    rule_int = {"mse": 1, "mae": 2, "abs_max": 3}[rule]
+    qr = 1536.0  # adaptive quant range
+
+    # Fused v2 path
+    packed_fused, sf_fused, info = torch.ops.tllm_linear_lite.fp4_quantize_fused(
+        x, 16, False, True, rule_int, qr, 1e-12, 0)
+
+    # Split reference using the global_scale from fused
+    gs_tensor = info[1:2]
+    packed_ref, sf_ref = torch.ops.tllm_linear_lite.fp4_quantize(
+        x, gs_tensor, 16, False, True, 1, rule_int)
+
+    assert torch.equal(packed_fused, packed_ref), \
+        f"FP4 mismatch at shape {shape}, {dtype}, rule={rule}"
+    assert torch.equal(sf_fused, sf_ref), \
+        f"SF mismatch at shape {shape}, {dtype}, rule={rule}"
+
+
+@pytest.mark.parametrize("dtype", DTYPES, ids=["bf16", "fp16"])
+@pytest.mark.parametrize("rule", ADAPTIVE_RULES)
+def test_bitexact_adaptive_fused_linear(dtype, rule):
+    """AC-1: LINEAR layout bit-exact for adaptive fused on (4096,6144)."""
+    x = torch.randn(4096, 6144, dtype=dtype, device="cuda")
+    rule_int = {"mse": 1, "mae": 2, "abs_max": 3}[rule]
+    qr = 1536.0
+
+    packed_fused, sf_fused, info = torch.ops.tllm_linear_lite.fp4_quantize_fused(
+        x, 16, False, False, rule_int, qr, 1e-12, 0)  # swizzled=False → LINEAR
+
+    gs_tensor = info[1:2]
+    packed_ref, sf_ref = torch.ops.tllm_linear_lite.fp4_quantize(
+        x, gs_tensor, 16, False, False, 1, rule_int)
+
+    assert torch.equal(packed_fused, packed_ref), \
+        f"LINEAR FP4 mismatch for {dtype}, rule={rule}"
+    assert torch.equal(sf_fused, sf_ref), \
+        f"LINEAR SF mismatch for {dtype}, rule={rule}"
+
+
+@pytest.mark.parametrize("dtype", DTYPES, ids=["bf16", "fp16"])
+@pytest.mark.parametrize("shape", SHAPES, ids=[f"{m}x{n}" for m, n in SHAPES])
+def test_v2_static6_matches_v1(shape, dtype):
+    """AC-2: V2 NONE (static_6) produces bit-exact output vs V1 on same input.
+
+    Uses forceV2=1 to skip v1 and directly launch v2 with Rule=NONE.
+    Both kernels call cvt_warp_fp16_to_fp4_impl_opt with the same global_scale,
+    so output must be identical.
+    """
+    m, n = shape
+    x = torch.randn(m, n, dtype=dtype, device="cuda")
+
+    # V1 fused path (default dispatch: static_6 → v1)
+    p_v1, sf_v1, info_v1 = torch.ops.tllm_linear_lite.fp4_quantize_fused(
+        x, 16, False, True, 0, 2688.0, 1e-12, 0, 0)
+
+    # V2 NONE path (forceV2=1 skips v1, directly launches v2 with Rule=NONE)
+    # Same-stream reuse: the guard allows this without waiting for the callback.
+    p_v2, sf_v2, info_v2 = torch.ops.tllm_linear_lite.fp4_quantize_fused(
+        x, 16, False, True, 0, 2688.0, 1e-12, 0, 1)
+
+    # V2 NONE must be bit-exact vs V1
+    assert torch.equal(p_v1, p_v2), f"V2 NONE != V1 FP4 at shape {shape}, {dtype}"
+    assert torch.equal(sf_v1, sf_v2), f"V2 NONE != V1 SF at shape {shape}, {dtype}"
+
+    # Cross-check: both match split reference
+    amax_ref, gs_ref = cuda_prologue(x, quant_range=2688.0)
+    p_ref, sf_ref = fp4_quantize(x, global_scale=gs_ref.unsqueeze(0))
+    assert torch.equal(p_v1, p_ref), f"V1 fused != split at shape {shape}, {dtype}"
+
+
+@pytest.mark.parametrize("rule", ADAPTIVE_RULES)
+@pytest.mark.parametrize("dtype", DTYPES, ids=["bf16", "fp16"])
+def test_adaptive_amax_precision(rule, dtype):
+    """AC-3: Fused v2 amax matches cuda_prologue reference within float32 ULP."""
+    x = torch.randn(256, 6144, dtype=dtype, device="cuda")
+    rule_int = {"mse": 1, "mae": 2, "abs_max": 3}[rule]
+    qr = 1536.0
+
+    _, _, info = torch.ops.tllm_linear_lite.fp4_quantize_fused(
+        x, 16, False, True, rule_int, qr, 1e-12, 0)
+    amax_fused = info[0].item()
+
+    amax_ref, _ = cuda_prologue(x, quant_range=qr)
+    assert abs(amax_fused - amax_ref.item()) < 1e-6, \
+        f"amax mismatch for rule={rule}, {dtype}"
+
+
+def test_zero_input_eps_clamp_adaptive():
+    """AC-3: Zero input with adaptive rule triggers eps clamping."""
+    x = torch.zeros(128, 6144, dtype=torch.bfloat16, device="cuda")
+    for rule_int in [1, 2, 3]:
+        _, _, info = torch.ops.tllm_linear_lite.fp4_quantize_fused(
+            x, 16, False, True, rule_int, 1536.0, 1e-12, 0)
+        assert info[0].item() > 0, f"amax should be > 0 for zero input, rule={rule_int}"
+        assert info[0].item() == pytest.approx(1e-12, abs=1e-20)
+
+
+@pytest.mark.parametrize("rule", ADAPTIVE_RULES)
+def test_adaptive_fused_stress(rule):
+    """AC-4: 1000 calls with adaptive fused across all shapes, no timeout."""
+    rule_int = {"mse": 1, "mae": 2, "abs_max": 3}[rule]
+    qr = 1536.0
+    for m, n in SHAPES:
+        x = torch.randn(m, n, dtype=torch.bfloat16, device="cuda")
+        for _ in range(200):
+            torch.ops.tllm_linear_lite.fp4_quantize_fused(
+                x, 16, False, True, rule_int, qr, 1e-12, 0)
+    torch.cuda.synchronize()
+
+
+@pytest.mark.parametrize("rule", ADAPTIVE_RULES)
+def test_nvfp4_dynamic_linear_adaptive_split(rule):
+    """AC-6: NVFP4DynamicLinear uses split path for adaptive rules.
+
+    Adaptive rules stay on split (triton_amax + fp4_quantize) in the linear module
+    because split is faster (0.90-0.98x fused per benchmarks). The standalone
+    fp4_quantize() API still routes adaptive to fused when above threshold.
+    """
+    from tllm_linear_lite.nvfp4_linear import NVFP4DynamicLinear
+    from tllm_linear_lite.quantize import _FOUROVERSIX_QUANT_RANGE
+
+    k = 6144
+    linear = NVFP4DynamicLinear(k, k, bias=False, scale_rule=rule).cuda()
+    x = torch.randn(14400, k, dtype=torch.bfloat16, device="cuda")
+
+    act_fp4, act_sf, act_amax = linear._quantize_activation(x)
+    assert act_fp4.shape[0] == 14400
+    assert act_amax.item() > 0
+
+    # Verify output matches split path: the module uses triton_amax for large
+    # tensors (>= 16M elements), so reproduce the exact split path.
+    from tllm_linear_lite.amax.triton_amax import triton_amax
+    qr = _FOUROVERSIX_QUANT_RANGE
+    _EPS = 1e-12
+    amax_ref = triton_amax(x).float().clamp_min(_EPS)
+    gs_ref = qr / amax_ref
+    p_ref, sf_ref = fp4_quantize(x, global_scale=gs_ref, scale_rule=rule)
+    assert torch.equal(act_fp4, p_ref), f"NVFP4DynamicLinear adaptive should use split for {rule}"
+    assert torch.equal(act_sf, sf_ref), f"SF mismatch for {rule}"
+
+
+@pytest.mark.parametrize("rule", ADAPTIVE_RULES)
+def test_nvfp4_dynamic_linear_small_split(rule):
+    """AC-6 negative: NVFP4DynamicLinear uses split path for small tensors."""
+    from tllm_linear_lite.nvfp4_linear import NVFP4DynamicLinear
+
+    k = 6144
+    linear = NVFP4DynamicLinear(k, k, bias=False, scale_rule=rule).cuda()
+    x = torch.randn(128, k, dtype=torch.bfloat16, device="cuda")  # small: 128*6144 < 30M
+
+    act_fp4, act_sf, act_amax = linear._quantize_activation(x)
+    assert act_fp4.shape[0] == 128
+    assert act_amax.item() > 0
+
+    # Verify output matches split path (global_scale computed separately).
+    from tllm_linear_lite.quantize import _SCALE_RULE_MAP, _FOUROVERSIX_QUANT_RANGE, _TLLM_QUANT_RANGE
+    rule_int = _SCALE_RULE_MAP[rule]
+    is_adaptive = rule_int != 0
+    qr = _FOUROVERSIX_QUANT_RANGE if is_adaptive else _TLLM_QUANT_RANGE
+    amax_ref, gs_ref = cuda_prologue(x, quant_range=qr)
+    p_ref, sf_ref = fp4_quantize(x, global_scale=gs_ref.unsqueeze(0), scale_rule=rule)
+    assert torch.equal(act_fp4, p_ref), f"Small tensor should use split path for {rule}"
+    assert torch.equal(act_sf, sf_ref), f"SF mismatch for small tensor split {rule}"
+
+
+@pytest.mark.parametrize("rule", ADAPTIVE_RULES)
+def test_adaptive_multistream(rule):
+    """AC-8: Concurrent adaptive fused on different streams produce correct results."""
+    rule_int = {"mse": 1, "mae": 2, "abs_max": 3}[rule]
+    qr = 1536.0
+
+    x1 = torch.randn(1024, 6144, dtype=torch.bfloat16, device="cuda")
+    x2 = torch.randn(1024, 6144, dtype=torch.bfloat16, device="cuda")
+    s1 = torch.cuda.Stream()
+    s2 = torch.cuda.Stream()
+
+    with torch.cuda.stream(s1):
+        for _ in range(50):
+            p1, sf1, info1 = torch.ops.tllm_linear_lite.fp4_quantize_fused(
+                x1, 16, False, True, rule_int, qr, 1e-12, 0)
+
+    with torch.cuda.stream(s2):
+        for _ in range(50):
+            p2, sf2, info2 = torch.ops.tllm_linear_lite.fp4_quantize_fused(
+                x2, 16, False, True, rule_int, qr, 1e-12, 0)
+
+    s1.synchronize()
+    s2.synchronize()
+
+    # Each stream's result must match its own split reference.
+    gs1 = info1[1:2]
+    gs2 = info2[1:2]
+    packed_ref1, sf_ref1 = torch.ops.tllm_linear_lite.fp4_quantize(
+        x1, gs1, 16, False, True, 1, rule_int)
+    packed_ref2, sf_ref2 = torch.ops.tllm_linear_lite.fp4_quantize(
+        x2, gs2, 16, False, True, 1, rule_int)
+
+    assert torch.equal(p1, packed_ref1), f"Stream 1 FP4 mismatch for {rule}"
+    assert torch.equal(sf1, sf_ref1), f"Stream 1 SF mismatch for {rule}"
+    assert torch.equal(p2, packed_ref2), f"Stream 2 FP4 mismatch for {rule}"
+    assert torch.equal(sf2, sf_ref2), f"Stream 2 SF mismatch for {rule}"
+    assert not torch.equal(p1, p2), "Distinct inputs should produce distinct outputs"
+
+
+def test_multistream_no_workspace_aliasing():
+    """AC-8 negative: different streams must use different workspace buffers.
+
+    Verifies that concurrent fused calls on separate streams produce independent
+    correct results even when interleaved, proving workspace isolation.
+    """
+    x1 = torch.randn(4096, 6144, dtype=torch.bfloat16, device="cuda") + 1.0  # positive bias
+    x2 = torch.randn(4096, 6144, dtype=torch.bfloat16, device="cuda") - 1.0  # negative bias
+    s1 = torch.cuda.Stream()
+    s2 = torch.cuda.Stream()
+
+    # Interleave calls across streams to maximize aliasing risk.
+    results_s1 = []
+    results_s2 = []
+    for _ in range(20):
+        with torch.cuda.stream(s1):
+            p1, sf1, info1 = torch.ops.tllm_linear_lite.fp4_quantize_fused(
+                x1, 16, False, True, 1, 1536.0, 1e-12, 0)
+            results_s1.append((p1.clone(), info1[0].item()))
+        with torch.cuda.stream(s2):
+            p2, sf2, info2 = torch.ops.tllm_linear_lite.fp4_quantize_fused(
+                x2, 16, False, True, 1, 1536.0, 1e-12, 0)
+            results_s2.append((p2.clone(), info2[0].item()))
+
+    s1.synchronize()
+    s2.synchronize()
+
+    # All results within each stream must be identical (deterministic).
+    for i in range(1, len(results_s1)):
+        assert torch.equal(results_s1[0][0], results_s1[i][0]), \
+            f"Stream 1 result {i} differs from result 0 — workspace aliasing suspected"
+    for i in range(1, len(results_s2)):
+        assert torch.equal(results_s2[0][0], results_s2[i][0]), \
+            f"Stream 2 result {i} differs from result 0 — workspace aliasing suspected"
+
+    # The two streams must produce different outputs (positive vs negative bias).
+    assert not torch.equal(results_s1[0][0], results_s2[0][0]), \
+        "Distinct biased inputs must produce distinct outputs"
+    # Amax values should differ significantly (positive bias ~1.0 vs negative bias ~1.0,
+    # but x1+1 and x2-1 have different distributions).
+    assert not torch.equal(results_s1[0][0], results_s2[0][0]) or \
+        abs(results_s1[0][1] - results_s2[0][1]) > 0.01, \
+        "Distinct biased inputs should produce distinguishable results"
+
+
+# ---------------------------------------------------------------------------
+# V2 Benchmarks
+# ---------------------------------------------------------------------------
+
+NEAR_THRESHOLD_SHAPES = [
+    (4096, 6144),   # 25.2M elements (below 30M threshold → split)
+    (5120, 6144),   # 31,457,280 elements = exactly 30*1024*1024 (at threshold → fused)
+    (6144, 6144),   # 37.7M elements (above threshold → fused)
+    (8192, 6144),   # 50.3M elements (well above threshold → fused)
+]
+
+
+def _benchmark_adaptive_shapes(shapes, title, warmup=20, repeat=100):
+    """Benchmark helper: fused v2 adaptive vs split for a given shape list."""
+    print()
+    print("=" * 110)
+    print(title)
+    print("=" * 110)
+    header = (f"{'Shape':>15} {'Elems':>8} {'Rule':>8} {'Split(us)':>10} {'Fused(us)':>10} "
+              f"{'Speedup':>8} {'F_p10':>8} {'F_p90':>8}")
+    print(header)
+    print("-" * 110)
+
+    for m, n in shapes:
+        for rule_int, rule_name in [(1, "MSE"), (2, "MAE"), (3, "ABS_MAX")]:
+            x = torch.randn(m, n, dtype=torch.bfloat16, device="cuda")
+            qr = 1536.0
+            elems = m * n
+
+            def split_fn():
+                buf = torch.ops.tllm_linear_lite.calculate_global_amax(x, qr, 1e-12)
+                torch.ops.tllm_linear_lite.fp4_quantize(x, buf[1:2], 16, False, True, 1, rule_int)
+
+            def fused_fn():
+                torch.ops.tllm_linear_lite.fp4_quantize_fused(
+                    x, 16, False, True, rule_int, qr, 1e-12, 0)
+
+            split_us = _time_fn(split_fn, warmup, repeat)
+            fused_med, fused_p10, fused_p90 = _time_fn(fused_fn, warmup, repeat, return_stats=True)
+            speedup = split_us / fused_med
+
+            print(f"({m:>5},{n})  {elems/1e6:>6.1f}M  {rule_name:>8}  {split_us:>8.1f}  {fused_med:>8.1f}  "
+                  f"{speedup:>7.2f}x  {fused_p10:>7.1f}  {fused_p90:>7.1f}")
+
+    print("=" * 110)
+
+
+def benchmark_fused_v2_adaptive(warmup=20, repeat=100):
+    """AC-9: Benchmark fused v2 adaptive vs split adaptive (representative shapes)."""
+    _benchmark_adaptive_shapes(
+        SHAPES,
+        f"Fused V2 Adaptive vs Split Adaptive — Representative Shapes (bf16)",
+        warmup, repeat)
+
+
+def benchmark_fused_v2_adaptive_near_threshold(warmup=20, repeat=100):
+    """AC-9: Benchmark fused v2 adaptive vs split at near-threshold shapes.
+
+    Measures around the 30M element breakeven to validate threshold decision.
+    Output of this function is saved as cc_fuse_docs/benchmark_v2_adaptive_near_threshold.log.
+    """
+    _benchmark_adaptive_shapes(
+        NEAR_THRESHOLD_SHAPES,
+        f"Fused V2 Adaptive vs Split Adaptive — Near-Threshold Shapes (bf16, threshold=51M)",
+        warmup, repeat)
+
+
+def benchmark_v2_vs_v1_static(warmup=20, repeat=100):
+    """AC-9: Benchmark v2 static_6 vs v1 static_6 (informational).
+
+    Uses forceV2=1 to isolate the v2 NONE path for direct comparison.
+    """
+    print()
+    print("=" * 80)
+    print("V2 Static_6 (forceV2=1) vs V1 Static_6 (informational, bf16)")
+    print("=" * 80)
+    print(f"{'Shape':>15} {'V1(us)':>10} {'V2(us)':>10} {'V2/V1':>8}")
+    print("-" * 80)
+
+    for m, n in SHAPES:
+        x = torch.randn(m, n, dtype=torch.bfloat16, device="cuda")
+
+        def v1_fn():
+            torch.ops.tllm_linear_lite.fp4_quantize_fused(
+                x, 16, False, True, 0, 2688.0, 1e-12, 0, 0)
+
+        def v2_fn():
+            torch.ops.tllm_linear_lite.fp4_quantize_fused(
+                x, 16, False, True, 0, 2688.0, 1e-12, 0, 1)  # forceV2=1
+
+        v1_us = _time_fn(v1_fn, warmup, repeat)
+        v2_us = _time_fn(v2_fn, warmup, repeat)
+        ratio = v2_us / v1_us
+
+        print(f"({m:>5},{n})  {v1_us:>8.1f}  {v2_us:>8.1f}  {ratio:>7.2f}x")
+
+    print("=" * 80)
+
+
+if __name__ == "__main__":
+    import sys
+    if "--benchmark" in sys.argv:
+        benchmark_fused_vs_split()
+        benchmark_fused_v2_adaptive()
+        benchmark_fused_v2_adaptive_near_threshold()
+        benchmark_v2_vs_v1_static()
+    elif "--benchmark-near-threshold" in sys.argv:
+        benchmark_fused_v2_adaptive_near_threshold()
+    else:
+        pytest.main([__file__, "-v"])
