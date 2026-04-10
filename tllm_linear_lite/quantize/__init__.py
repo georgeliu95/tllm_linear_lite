@@ -65,53 +65,6 @@ _TLLM_QUANT_RANGE = 6.0 * 448.0  # 2688
 # FourOverSix adaptive: max_e2m1=6, max_e4m3=256 → encode_scale = 1536/amax
 _FOUROVERSIX_QUANT_RANGE = 6.0 * 256.0  # 1536
 
-# Fused path element threshold: below this, barrier overhead > L2 reuse benefit.
-# Static (v1): 25M=0.96x, 38M=~1.1x → breakeven ~30M on B200.
-# Adaptive (v2, post-optimization benchmark with barrier opt + L2 policy):
-#   31.5M (5120x6144): MSE 1.06x, MAE 1.06x, ABS_MAX 1.02x → all rules >= 1.00x
-#   37.7M (6144x6144): MSE 1.06x, MAE 1.08x, ABS_MAX 1.05x → all rules >= 1.00x
-#   50.3M (8192x6144): MSE 1.04x, MAE 0.96x, ABS_MAX 1.01x → MAE fails < 1.00x
-# Conservative single threshold: must guarantee fused >= 1.00x for ALL adaptive rules.
-# Set above 50.3M to exclude (8192x6144) MAE regression.
-_FUSED_ELEM_THRESHOLD = 51 * 1024 * 1024
-
-
-def resolve_quantize_path(
-    x: torch.Tensor,
-    *,
-    global_scale: "torch.Tensor | float | None" = None,
-    scale_rule: str = "static_6",
-) -> str:
-    """Return the quantization dispatch path ('fused' or 'split') for the given inputs.
-
-    Mirrors the full eligibility logic used by the C++ launcher:
-    - global_scale must be None (auto-compute)
-    - scale_rule must be in _SCALE_RULE_MAP (static_6, mse, mae, abs_max)
-    - Tensor must have >= _FUSED_ELEM_THRESHOLD elements (barrier overhead)
-    - GPU must be SM100+ (fused kernel uses SM100-only PTX instructions)
-
-    On SM100+, both static_6 and adaptive rules can use the fused path:
-    - static_6 uses fused v1 (__launch_bounds__(512,4)); if v1 occupancy gate
-      fails, cascades to v2 NONE
-    - adaptive uses fused v2 (__launch_bounds__(512,3), ~43 regs/thread budget)
-    Both v1 and v2 have runtime occupancy gates that fall back to split if
-    full-grid residency cannot be guaranteed.
-    """
-    if global_scale is not None:
-        return "split"
-    if scale_rule not in _SCALE_RULE_MAP:
-        return "split"
-    if x.dtype not in (torch.float16, torch.bfloat16):
-        return "split"
-    if x.numel() < _FUSED_ELEM_THRESHOLD:
-        return "split"
-    if x.is_cuda:
-        props = torch.cuda.get_device_properties(x.device)
-        if props.major < 10:
-            return "split"
-    return "fused"
-
-
 def fp4_quantize(
     x: torch.Tensor,
     *,
@@ -150,12 +103,6 @@ def fp4_quantize(
 
         is_adaptive = scale_rule_int != 0
         quant_range = _FOUROVERSIX_QUANT_RANGE if is_adaptive else _TLLM_QUANT_RANGE
-
-        if resolve_quantize_path(x, global_scale=global_scale, scale_rule=scale_rule) == "fused":
-            packed, sf, _amax_scale = torch.ops.tllm_linear_lite.fp4_quantize_fused(
-                x, 16, False, swizzled, scale_rule_int, quant_range, 1e-12, 0,
-            )
-            return (packed, sf)
 
         if global_scale is None:
             global_scale = (quant_range / x.abs().amax().float()).item()
@@ -239,6 +186,5 @@ __all__ = [
     "FOUROVERSIX_AVAILABLE",
     "fp4_quantize",
     "fp4_quantize_with_amax",
-    "resolve_quantize_path",
     "calculate_nvfp4_global_scale",
 ]
