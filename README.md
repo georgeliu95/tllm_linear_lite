@@ -93,8 +93,8 @@ tllm_linear_lite/
 
 - Python >= 3.10
 - PyTorch >= 2.4 (with CUDA support)
-- CUDA Toolkit 12.x+ (adaptive quantize kernel requires **CUDA 13.1+** for `cvt.rn.satfinite.e2m1x2.f16x2` PTX ISA 9.1 instruction)
-- GPU: Blackwell (sm_100a) required for FP4 E2M1 PTX instructions
+- CUDA Toolkit 12.x+ for FP8 blockscale quantize/GEMM.
+- CUDA Toolkit **13.1+** and Blackwell (sm_100a) for the full NVFP4/FP4 build, because FP4 E2M1 paths require PTX ISA 9.1 instructions such as `cvt.rn.satfinite.e2m1x2.f16x2`.
 
 ## Installation
 
@@ -104,11 +104,14 @@ cd tllm_linear_lite/
 # Init CUTLASS submodule (header-only, needed by cuda_core + CUTLASS backends)
 git submodule update --init --depth 1
 
-# Build for Blackwell (B200/B100)
-TORCH_CUDA_ARCH_LIST="10.0a" pip install -e . --no-build-isolation
+# Hopper/H20/H100 FP8-only build. This is also the default on CUDA 12.x.
+CUDA_HOME=/usr/local/cuda TORCH_CUDA_ARCH_LIST="9.0" pip install -e . --no-build-isolation
+
+# Full Blackwell NVFP4 + FP8 build on CUDA 13.1+.
+TLLM_LINEAR_LITE_BUILD_MODE=full TORCH_CUDA_ARCH_LIST="10.0a" pip install -e . --no-build-isolation
 
 # Or with uv
-TORCH_CUDA_ARCH_LIST="10.0a" uv pip install -e . --system --break-system-packages --no-build-isolation
+CUDA_HOME=/usr/local/cuda TORCH_CUDA_ARCH_LIST="9.0" uv pip install -e . --system --break-system-packages --no-build-isolation
 
 # Optional: install Cute DSL backend dependencies (Blackwell SM100/SM103 only)
 pip install nvidia-cutlass-dsl>=4.3.4 cuda-core apache-tvm-ffi==0.1.6
@@ -117,6 +120,10 @@ pip install nvidia-cutlass-dsl>=4.3.4 cuda-core apache-tvm-ffi==0.1.6
 
 > **Note**: `sm_100a` (not `sm_100`) is required. The `a` suffix enables architecture-specific
 > instructions like `cvt.rn.satfinite.e2m1x2.f32` and `__nv_cvt_float_to_e8m0`.
+
+`TLLM_LINEAR_LITE_BUILD_MODE` accepts `auto` (default), `fp8_only`, and `full`. In `auto`,
+CUDA 12.x builds only the FP8 blockscale extension sources, while CUDA 13.1+ enables the
+full NVFP4/FP4 source set.
 
 ## Usage
 

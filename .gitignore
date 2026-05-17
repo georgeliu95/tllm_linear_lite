@@ -3,3 +3,7 @@ __pycache__/
 *.nsys-rep
 *.ncu-rep
 *.txt
+build/
+*.egg-info/
+.pytest_cache/
+*.sqlite

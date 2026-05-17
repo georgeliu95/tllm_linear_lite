@@ -13,12 +13,26 @@
 # limitations under the License.
 
 """
-tllm_linear_lite: Standalone FP4 quantization ops.
+tllm_linear_lite: Standalone NVFP4 and FP8 block-scale quantize / GEMM ops.
 
 After building, the following PyTorch ops are available:
     torch.ops.tllm_linear_lite.fp4_quantize(input, globalScale, sfVecSize,
         sfUseUE8M0=False, isSfSwizzledLayout=True, kernelVersion=1, scaleRule=0)
     torch.ops.tllm_linear_lite.calculate_nvfp4_global_scale(input, tokensPerBatch)
+    torch.ops.tllm_linear_lite.fp8_blockscale_quantize_1x128(
+        input, sf_layout=0, use_ue8m0=False) -> (Tensor, Tensor)
+    torch.ops.tllm_linear_lite.fp8_blockscale_quantize_128x128(input)
+        -> (Tensor, Tensor)
+    torch.ops.tllm_linear_lite.cublaslt_fp8_blockscale_gemm(
+        a, b, scale_a, scale_b, out_dtype=None) -> Tensor
+    torch.ops.tllm_linear_lite.sm89_fp8_blockscale_gemm(
+        a, b, scale_a, scale_b, out_dtype=None) -> Tensor      # P2 Ada-only
+    torch.ops.tllm_linear_lite.deep_gemm_fp8_blockscale_gemm(
+        a, b, scale_a, scale_b, out_dtype=None) -> Tensor      # P3 Hopper-only
+
+High-level Python APIs (import directly from submodules):
+    from tllm_linear_lite.nvfp4_linear import NVFP4DynamicLinear
+    from tllm_linear_lite.fp8_blockscale_linear import FP8BlockScaleDynamicLinear
 """
 
 import os
