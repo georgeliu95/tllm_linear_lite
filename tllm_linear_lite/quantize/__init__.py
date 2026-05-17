@@ -145,8 +145,20 @@ def calculate_nvfp4_global_scale(
     return torch.ops.tllm_linear_lite.calculate_nvfp4_global_scale(x, tokens_per_batch)
 
 
+from tllm_linear_lite.quantize.fp8_blockscale import (
+    SF_LAYOUT_DEEPGEMM,
+    SF_LAYOUT_ROW_MAJOR,
+    fp8_blockscale_quantize_act,
+    fp8_blockscale_quantize_weight,
+)
+
+
 __all__ = [
     "FOUROVERSIX_AVAILABLE",
     "fp4_quantize",
     "calculate_nvfp4_global_scale",
+    "fp8_blockscale_quantize_act",
+    "fp8_blockscale_quantize_weight",
+    "SF_LAYOUT_ROW_MAJOR",
+    "SF_LAYOUT_DEEPGEMM",
 ]

@@ -13,11 +13,16 @@
 # limitations under the License.
 
 """
-Build script for tllm_linear_lite NVFP4 CUDA extension.
+Build script for tllm_linear_lite CUDA extension.
 
 Usage:
     pip install -e .          # editable install
     python setup.py build_ext --inplace  # build only
+
+Build modes:
+    TLLM_LINEAR_LITE_BUILD_MODE=auto      # default: full when CUDA>=13.1, else FP8-only
+    TLLM_LINEAR_LITE_BUILD_MODE=full      # NVFP4 + FP8 blockscale
+    TLLM_LINEAR_LITE_BUILD_MODE=fp8_only  # FP8 blockscale only, useful on Hopper/CUDA 12.x
 
 After building, use the ops as:
     import tllm_linear_lite
@@ -25,11 +30,12 @@ After building, use the ops as:
     torch.ops.tllm_linear_lite.cublaslt_fp4_gemm(...)
 """
 
+import json
 import os
 from pathlib import Path
 
 from setuptools import find_packages, setup
-from torch.utils.cpp_extension import BuildExtension, CUDAExtension
+from torch.utils.cpp_extension import BuildExtension, CUDAExtension, CUDA_HOME
 
 # ---------------------------------------------------------------------------
 # Paths
@@ -38,14 +44,77 @@ ROOT_DIR = Path(__file__).parent.resolve()
 QUANTIZE_DIR = ROOT_DIR / "quantize"
 GEMM_DIR = ROOT_DIR / "gemm"
 
+def _parse_cuda_version() -> tuple[int, int] | None:
+    """Return CUDA toolkit major/minor from CUDA_HOME files when available."""
+    cuda_home_str = CUDA_HOME or os.environ.get("CUDA_HOME")
+    if not cuda_home_str:
+        return None
+    cuda_home = Path(cuda_home_str)
+
+    version_json = cuda_home / "version.json"
+    if version_json.exists():
+        try:
+            data = json.loads(version_json.read_text(encoding="utf-8"))
+            version = data.get("cuda", {}).get("version") or data.get("cuda", {}).get("name", "")
+            parts = str(version).split(".")
+            return int(parts[0]), int(parts[1])
+        except (OSError, ValueError, KeyError, IndexError, json.JSONDecodeError):
+            pass
+
+    version_txt = cuda_home / "version.txt"
+    if version_txt.exists():
+        try:
+            text = version_txt.read_text(encoding="utf-8")
+            for token in text.replace(",", " ").split():
+                if token.count(".") >= 1 and token[0].isdigit():
+                    parts = token.split(".")
+                    return int(parts[0]), int(parts[1])
+        except (OSError, ValueError, IndexError):
+            pass
+
+    return None
+
+
+def _enable_fp4_sources() -> bool:
+    """Select whether to build CUDA-13.1/Blackwell-only NVFP4 sources."""
+    mode = os.environ.get("TLLM_LINEAR_LITE_BUILD_MODE", "auto").strip().lower()
+    if mode not in {"auto", "full", "fp8_only"}:
+        raise ValueError(
+            "TLLM_LINEAR_LITE_BUILD_MODE must be one of: auto, full, fp8_only"
+        )
+    if mode == "fp8_only":
+        return False
+
+    cuda_version = _parse_cuda_version()
+    cuda_supports_fp4 = cuda_version is not None and cuda_version >= (13, 1)
+    if mode == "full":
+        if not cuda_supports_fp4:
+            raise RuntimeError(
+                "TLLM_LINEAR_LITE_BUILD_MODE=full requires CUDA Toolkit >= 13.1 "
+                "for NVFP4 sources. Use TLLM_LINEAR_LITE_BUILD_MODE=fp8_only "
+                "on CUDA 12.x Hopper systems."
+            )
+        return True
+
+    return cuda_supports_fp4
+
+
 # ---------------------------------------------------------------------------
 # Source files
 # ---------------------------------------------------------------------------
-sources = [
-    # Quantize ops
+fp8_sources = [
+    str(QUANTIZE_DIR / "fp8_blockscale_quantize_op.cu"),
+    str(GEMM_DIR / "cublaslt_fp8_blockscale_gemm.cpp"),
+    # FP8 blockscale arch-specific kernels (P2 / P3)
+    str(GEMM_DIR / "sm89_fp8_blockscale_gemm_op.cu"),         # P2: Ada CUTLASS
+    str(GEMM_DIR / "deep_gemm_fp8_blockscale_gemm_op.cu"),    # P3: Hopper deep_gemm JIT
+]
+
+fp4_sources = [
+    # NVFP4 quantize ops
     str(QUANTIZE_DIR / "quantization.cu"),
     str(QUANTIZE_DIR / "fp4_quantize_op.cu"),
-    # GEMM ops
+    # NVFP4 GEMM ops
     str(GEMM_DIR / "cublaslt_fp4_gemm.cpp"),
     str(GEMM_DIR / "cuda_core_nvfp4_gemm.cu"),
     str(GEMM_DIR / "cutlass_fp4_gemm_op.cu"),
@@ -53,6 +122,9 @@ sources = [
     str(GEMM_DIR / "cutlass_fp4" / "fp4_gemm_fp16.cu"),
     str(GEMM_DIR / "cutlass_fp4" / "fp4_gemm_bf16.cu"),
 ]
+
+enable_fp4 = _enable_fp4_sources()
+sources = fp8_sources + (fp4_sources if enable_fp4 else [])
 
 # ---------------------------------------------------------------------------
 # CUTLASS FP4 GEMM headers
@@ -80,12 +152,22 @@ nvcc_flags = [
     "--use_fast_math",
     "-DENABLE_BF16",
     "-DENABLE_FP8",
-    "-DENABLE_FP4",
-    "-DUSING_OSS_CUTLASS_FP4_GEMM",
+    # PyTorch's CUDAExtension defines __CUDA_NO_* conversion macros before
+    # user flags. FP8 quantize kernels need half/bfloat16 <-> float conversion.
+    "-U__CUDA_NO_HALF_OPERATORS__",
+    "-U__CUDA_NO_HALF_CONVERSIONS__",
+    "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
+    "-U__CUDA_NO_HALF2_OPERATORS__",
     # Suppress annoying warnings from CUDA headers
     "--expt-relaxed-constexpr",
     "--expt-extended-lambda",
 ]
+
+if enable_fp4:
+    nvcc_flags.extend([
+        "-DENABLE_FP4",
+        "-DUSING_OSS_CUTLASS_FP4_GEMM",
+    ])
 
 # Let PyTorch's BuildExtension handle CUDA architectures via TORCH_CUDA_ARCH_LIST.
 # Set a default if not already in the environment.
@@ -93,9 +175,15 @@ nvcc_flags = [
 # used in FP4 kernels (e2m1 conversion PTX, __nv_fp8_e8m0, etc.).
 # The "a" suffix means architecture-specific (non-forward-compatible).
 if "TORCH_CUDA_ARCH_LIST" not in os.environ:
-    os.environ["TORCH_CUDA_ARCH_LIST"] = "8.0;8.6;8.9;9.0;10.0a;12.0a"
+    if enable_fp4:
+        os.environ["TORCH_CUDA_ARCH_LIST"] = "8.9;9.0;10.0a;12.0a"
+    else:
+        os.environ["TORCH_CUDA_ARCH_LIST"] = "8.9;9.0"
 
-# Include paths
+# Include paths.
+# GEMM_DIR is essential: NVRTC at runtime resolves <deep_gemm/...> includes
+# relative to it, and the vendored deep_gemm/ and ada_blockwise/ headers all
+# live under GEMM_DIR.
 include_dirs = [
     str(QUANTIZE_DIR),
     str(GEMM_DIR),
@@ -105,6 +193,14 @@ include_dirs = [
 ]
 
 # ---------------------------------------------------------------------------
+# Library dependencies
+# ---------------------------------------------------------------------------
+# - cublasLt: FP4 + cuBLASLt FP8 BlockScale paths
+# - nvrtc:    deep_gemm JIT compilation (P3)
+# - cuda:     CUDA Driver API used by deep_gemm Runtime (cuLibraryLoad...)
+libraries = ["cublasLt", "nvrtc", "cuda"]
+
+# ---------------------------------------------------------------------------
 # Extension
 # ---------------------------------------------------------------------------
 ext_modules = [
@@ -112,7 +208,7 @@ ext_modules = [
         name="tllm_linear_lite._C",
         sources=sources,
         include_dirs=include_dirs,
-        libraries=["cublasLt"],
+        libraries=libraries,
         extra_compile_args={
             "cxx": cxx_flags,
             "nvcc": nvcc_flags,
@@ -126,7 +222,10 @@ ext_modules = [
 setup(
     name="tllm_linear_lite",
     version="0.1.0",
-    description="Standalone NVFP4 quantize + GEMM ops (no TensorRT-LLM dependency)",
+    description=(
+        "Standalone NVFP4 + FP8 blockscale quantize / GEMM ops "
+        "(no TensorRT-LLM dependency)"
+    ),
     packages=find_packages(),
     ext_modules=ext_modules,
     cmdclass={"build_ext": BuildExtension},
