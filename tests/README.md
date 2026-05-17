@@ -10,12 +10,16 @@ tests/
 ├── test_quantize.py        # FP4 quantize: correctness + performance + adaptive 4/6
 ├── test_nvfp4_gemm.py      # NVFP4 GEMM: multi-backend correctness (vs nn.Linear)
 ├── test_nvfp4_linear.py    # NVFP4DynamicLinear: end-to-end correctness
+├── test_fp8_blockscale_quantize.py  # FP8 1x128 / 128x128 quantize correctness
+├── test_fp8_blockscale_gemm.py      # FP8 block-scale GEMM + auto dispatch policy
+├── test_fp8_blockscale_linear.py    # FP8BlockScaleDynamicLinear end-to-end correctness
 └── test_fouroversix/       # fouroversix integration example (has its own README)
 ```
 
 ## Prerequisites
 
-- Blackwell GPU (SM100+)
+- Blackwell GPU (SM100+) for the full NVFP4 path
+- SM89+ GPU for FP8 block-scale quantize/GEMM tests; SM-specific backends are gated
 - `tllm_linear_lite` installed (`pip install -e .`)
 - Optional: `fouroversix` (for cross-validation, see `test_fouroversix/README.md`)
 - Optional: `tensorrt_llm` (for `--compare-trtllm`)
@@ -324,6 +328,76 @@ configs. Sample output (B200, bf16, gemm=cublaslt):
 - **Prologue**: `cuda_prologue` single-kernel amax+scale (tllm, ~15 us for M≤128); `quantize_fp4_prologue` (fouroversix — includes buffer allocation + zeroing + prologue kernel, ~39 us)
 - **Quant**: `fp4_quantize` kernel (tllm); `quantize_fp4_main` (fouroversix)
 - **GEMM**: `nvfp4_gemm` (same backend for all configs within a shape)
+
+---
+
+## test_fp8_blockscale_quantize.py
+
+FP8 1x128 / 128x128 block-scale quantization correctness tests.
+
+### Coverage
+
+| Test | What it checks |
+|------|---------------|
+| 1x128 row-major | FP8 activation values plus `[M, K/128]` FP32 scales reconstruct within FP8 tolerance |
+| 1x128 deepgemm | DeepGEMM scale layout `[K/128, pad4(M)]` stores the same scale values as row-major |
+| UE8M0 | `use_ue8m0=True` rounds dequant scales to powers of two |
+| 128x128 weight | FP8 weight values plus `[ceil(N/128), ceil(K/128)]` FP32 scales reconstruct within FP8 tolerance |
+| Validation | Rejects CPU tensors, FP32 input tensors, and invalid scale layouts |
+
+### Example
+
+```bash
+python -m pytest tests/test_fp8_blockscale_quantize.py -v
+```
+
+---
+
+## test_fp8_blockscale_gemm.py
+
+FP8 block-scale GEMM correctness and dispatch policy tests. The test quantizes
+BF16 inputs, runs the selected FP8 backend, dequantizes the FP8 operands, and
+compares against an FP32 reference matmul.
+
+### Coverage
+
+| Test | When it runs | What it checks |
+|------|--------------|---------------|
+| cuBLASLt GEMM | any supported SM | `cublaslt` output matches FP32 reference within tolerance |
+| output dtype | any supported SM | `cublaslt` supports FP16, BF16, and FP32 outputs |
+| auto dispatch | any supported SM | `auto` output matches the explicitly resolved backend |
+| SM89 backend | SM89 only | `sm89` output matches FP32 reference |
+| deep_gemm backend | SM90 only | `deep_gemm` output matches FP32 reference |
+| resolver policy | no target GPU required | SM90 small-M falls back to `cublaslt`; SM90 large-M BF16 uses `deep_gemm`; FP16 output falls back to `cublaslt`; SM89 falls back to `cublaslt` when `N%128!=0` |
+| unimplemented backend | any supported SM | `trtllm_gen` raises `NotImplementedError` |
+
+### Example
+
+```bash
+python -m pytest tests/test_fp8_blockscale_gemm.py -v
+```
+
+---
+
+## test_fp8_blockscale_linear.py
+
+End-to-end correctness tests for `FP8BlockScaleDynamicLinear`.
+
+### Coverage
+
+| Test | What it checks |
+|------|---------------|
+| from_linear | Converted module matches `nn.Linear` within FP8 tolerance |
+| N-D input | 3-D input reshapes through the module correctly |
+| state_dict | Save/load preserves output bit-exactly |
+| backend parity | Explicit `sm89`, `deep_gemm`, and `cublaslt` backends match `nn.Linear` on supported SMs |
+| FP16 auto | FP16 Linear with `gemm_backend="auto"` uses a supported backend instead of BF16-only specialized backends |
+
+### Example
+
+```bash
+python -m pytest tests/test_fp8_blockscale_linear.py -v
+```
 
 ---
 

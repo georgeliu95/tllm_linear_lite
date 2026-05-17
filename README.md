@@ -1,6 +1,6 @@
 # tllm_linear_lite
 
-Standalone modules for the NVFP4 GEMM pipeline, extracted from [TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM) with **no TensorRT-LLM dependency**. Includes FP4 quantization, NVFP4 GEMM (Cute DSL + CUTLASS + cuBLASLt + CUDA core), and single-kernel CUDA amax/global_scale prologue.
+Standalone modules for NVFP4 and FP8 block-scale Linear pipelines, extracted from [TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM) with **no TensorRT-LLM dependency**. Includes FP4 quantization, NVFP4 GEMM (Cute DSL + CUTLASS + cuBLASLt + CUDA core), FP8 block-scale quantization/GEMM, and single-kernel CUDA amax/global_scale prologue.
 
 ## Provided Ops
 
@@ -11,6 +11,8 @@ Standalone modules for the NVFP4 GEMM pipeline, extracted from [TensorRT-LLM](ht
 | `torch.ops.tllm_linear_lite.fp4_quantize` | `(input, globalScale?, sfVecSize, sfUseUE8M0, isSfSwizzledLayout) -> (Tensor, Tensor)` | Block-wise FP4 (E2M1) quantization with FP8 E4M3 scale factors |
 | `torch.ops.tllm_linear_lite.calculate_nvfp4_global_scale` | `(input, tokensPerBatch?) -> Tensor` | Per-token global scale computation for NVFP4 |
 | `torch.ops.tllm_linear_lite.calculate_global_amax` | `(input, quantRange=0, eps=1e-12) -> Tensor` | Single-kernel global amax + optional fused global_scale (last-block reduction) |
+| `torch.ops.tllm_linear_lite.fp8_blockscale_quantize_1x128` | `(input, sf_layout=0, use_ue8m0=False) -> (Tensor, Tensor)` | FP8 E4M3 activation quantization with 1x128 FP32 block scales |
+| `torch.ops.tllm_linear_lite.fp8_blockscale_quantize_128x128` | `(input) -> (Tensor, Tensor)` | FP8 E4M3 weight quantization with 128x128 FP32 block scales |
 
 ### GEMM (CUDA extension)
 
@@ -19,6 +21,9 @@ Standalone modules for the NVFP4 GEMM pipeline, extracted from [TensorRT-LLM](ht
 | `torch.ops.tllm_linear_lite.cutlass_fp4_gemm` | `(a, b, scale_a, scale_b, alpha, out_dtype?) -> Tensor` | CUTLASS 3.x FP4 GEMM, best perf (K%32==0, N%32==0) |
 | `torch.ops.tllm_linear_lite.cublaslt_fp4_gemm` | `(a, b, scale_a, scale_b, alpha, bias?, out_dtype?) -> Tensor` | cuBLASLt FP4 BlockScaleGemm, all shapes, supports fused bias epilogue |
 | `torch.ops.tllm_linear_lite.cuda_core_nvfp4_gemm` | `(a, b, scale_a, scale_b, alpha, out_dtype?) -> Tensor` | CUDA core FP4 GEMM, M <= 16 (decode phase) |
+| `torch.ops.tllm_linear_lite.cublaslt_fp8_blockscale_gemm` | `(a, b, scale_a, scale_b, out_dtype?) -> Tensor` | cuBLASLt FP8 BlockScale GEMM, FP16/BF16/FP32 output |
+| `torch.ops.tllm_linear_lite.sm89_fp8_blockscale_gemm` | `(a, b, scale_a, scale_b, out_dtype?) -> Tensor` | SM89 Ada FP8 BlockScale GEMM, BF16 output |
+| `torch.ops.tllm_linear_lite.deep_gemm_fp8_blockscale_gemm` | `(a, b, scale_a, scale_b, out_dtype?) -> Tensor` | SM90 Hopper deep_gemm FP8 BlockScale GEMM, BF16 output |
 
 ### Python API
 
@@ -33,6 +38,10 @@ Standalone modules for the NVFP4 GEMM pipeline, extracted from [TensorRT-LLM](ht
 | `triton_amax(...)` | `tllm_linear_lite.amax` | Global absolute maximum with autotuning (legacy, slower than cuda_prologue) |
 | `triton_amax_partial(...)` | `tllm_linear_lite.amax` | Block-level partial amax (no final reduction) |
 | `NVFP4DynamicLinear` | `tllm_linear_lite.nvfp4_linear` | End-to-end W4A4 dynamic-quantized `nn.Linear` replacement (tllm or fouroversix quant, auto GEMM dispatch) |
+| `fp8_blockscale_quantize_act(...)` | `tllm_linear_lite.quantize.fp8_blockscale` | FP8 1x128 activation quantize wrapper with row-major or deep_gemm scale layout |
+| `fp8_blockscale_quantize_weight(...)` | `tllm_linear_lite.quantize.fp8_blockscale` | FP8 128x128 weight quantize wrapper |
+| `fp8_blockscale_gemm(...)` | `tllm_linear_lite.fp8_blockscale_gemm` | Unified FP8 block-scale GEMM dispatch across cuBLASLt, SM89, and SM90 deep_gemm |
+| `FP8BlockScaleDynamicLinear` | `tllm_linear_lite.fp8_blockscale_linear` | End-to-end FP8 block-scale dynamic-quantized `nn.Linear` replacement |
 
 ## Project Structure
 
@@ -45,8 +54,11 @@ tllm_linear_lite/
 │   ├── __init__.py                 # Loads .so, registers ops
 │   ├── nvfp4_gemm.py              # Unified GEMM dispatch (auto/cutedsl/cutlass/cublaslt/cuda_core)
 │   ├── nvfp4_linear.py            # NVFP4DynamicLinear nn.Module (fused quantize + GEMM)
+│   ├── fp8_blockscale_gemm.py     # Unified FP8 block-scale GEMM dispatch
+│   ├── fp8_blockscale_linear.py   # FP8BlockScaleDynamicLinear nn.Module
 │   ├── quantize/                   # FP4 quantize Python API
-│   │   └── __init__.py             # fp4_quantize(), calculate_nvfp4_global_scale(), backend dispatch
+│   │   ├── __init__.py             # fp4_quantize(), FP8 exports, backend dispatch
+│   │   └── fp8_blockscale.py       # FP8 1x128 / 128x128 quantize wrappers
 │   ├── cutedsl/                    # Cute DSL backend (Python-only, optional)
 │   │   ├── __init__.py             # IS_CUTLASS_DSL_AVAILABLE check
 │   │   ├── runner.py               # CuteDSLNVFP4Runner (simplified from TRT-LLM)
@@ -63,11 +75,17 @@ tllm_linear_lite/
 ├── quantize/                       # FP4 quantization CUDA sources
 │   ├── tllm_compat.cuh             # Standalone compat header (replaces TRT-LLM common/)
 │   ├── quantization.{h,cuh,cu}     # FP4 quantization kernels
-│   └── fp4_quantize_op.cu          # PyTorch op registration
-├── gemm/                           # NVFP4 GEMM CUDA sources
+│   ├── fp4_quantize_op.cu          # FP4 PyTorch op registration
+│   └── fp8_blockscale_quantize_op.cu # FP8 1x128 / 128x128 quantize ops
+├── gemm/                           # NVFP4 + FP8 GEMM CUDA sources
 │   ├── cublaslt_fp4_gemm.cpp       # cuBLASLt BlockScaleGemm backend
+│   ├── cublaslt_fp8_blockscale_gemm.cpp # cuBLASLt FP8 BlockScale backend
+│   ├── sm89_fp8_blockscale_gemm_op.cu # Ada SM89 FP8 backend wrapper
+│   ├── deep_gemm_fp8_blockscale_gemm_op.cu # Hopper SM90 deep_gemm wrapper
 │   ├── cuda_core_nvfp4_gemm.cu     # CUDA core backend (M<=16, uses CUTLASS + CUB)
 │   ├── cutlass_fp4_gemm_op.cu      # CUTLASS backend PyTorch op wrapper
+│   ├── ada_blockwise/              # Vendored SM89 FP8 CUTLASS/CUTE kernel headers
+│   ├── deep_gemm/                  # Vendored SM90 deep_gemm headers + lite compat shim
 │   └── cutlass_fp4/                # CUTLASS 3.x FP4 GEMM templates (SM100/103/120)
 │       ├── trtllm_cutlass_compat.h # Standalone compat for CUTLASS kernel headers
 │       ├── cutlass_type_conversion.h # Minimal dtype conversion (no NvInferRuntime.h)
@@ -83,6 +101,9 @@ tllm_linear_lite/
     ├── test_quantize.py            # Quantize correctness + perf
     ├── test_nvfp4_gemm.py          # GEMM correctness (vs nn.Linear) + perf
     ├── test_nvfp4_linear.py        # NVFP4DynamicLinear end-to-end correctness
+    ├── test_fp8_blockscale_quantize.py # FP8 block-scale quantize correctness
+    ├── test_fp8_blockscale_gemm.py     # FP8 block-scale GEMM correctness + dispatch policy
+    ├── test_fp8_blockscale_linear.py   # FP8BlockScaleDynamicLinear correctness
     └── test_fouroversix/           # fouroversix integration example
         ├── fouroversix_example.py  # Quantize + GEMM with fouroversix
         ├── fouroversix.patch       # Patch for QuantizedTensor.to() method
@@ -204,6 +225,83 @@ nvfp4_cublaslt = NVFP4DynamicLinear.from_linear(linear, gemm_backend="cublaslt")
 > - Only SWIZZLED scale factor layout (cuda_core backend not used by the module)
 > - Bias epilogue fusion only on cublaslt backend; other backends use post-GEMM addition
 
+### FP8 BlockScale Quantization
+
+```python
+import torch
+from tllm_linear_lite.quantize.fp8_blockscale import (
+    fp8_blockscale_quantize_act,
+    fp8_blockscale_quantize_weight,
+)
+
+act = torch.randn(128, 5120, device="cuda", dtype=torch.bfloat16)
+weight = torch.randn(5120, 5120, device="cuda", dtype=torch.bfloat16)
+
+# cuBLASLt layout: activation scales are [M, K/128].
+act_fp8, act_sf = fp8_blockscale_quantize_act(act, sf_layout="row_major")
+
+# deep_gemm / SM89 layout: activation scales are [K/128, pad4(M)].
+act_fp8_dg, act_sf_dg = fp8_blockscale_quantize_act(act, sf_layout="deepgemm")
+
+# Weight scales are [ceil(N/128), ceil(K/128)] and are shared by all FP8 backends.
+weight_fp8, weight_sf = fp8_blockscale_quantize_weight(weight)
+```
+
+### FP8 BlockScale GEMM
+
+```python
+from tllm_linear_lite.fp8_blockscale_gemm import (
+    fp8_blockscale_gemm,
+    required_sf_layout,
+    resolve_backend,
+)
+
+M, N, K = 128, 5120, 5120
+backend = resolve_backend(
+    "auto", M=M, N=N, K=K, output_dtype=torch.bfloat16,
+)
+sf_layout = required_sf_layout(backend)
+act_fp8, act_sf = fp8_blockscale_quantize_act(act, sf_layout=sf_layout)
+
+out = fp8_blockscale_gemm(
+    act_fp8, weight_fp8,
+    act_sf, weight_sf,
+    output_dtype=torch.bfloat16,
+    backend=backend,
+)
+```
+
+Auto dispatch is shape- and dtype-aware:
+
+| Target | Auto policy |
+|--------|-------------|
+| SM89 | Use `sm89` only for BF16 output, `N%128==0`, `K%128==0`; otherwise fall back to `cublaslt` when supported. |
+| SM90 | Use `deep_gemm` for BF16 large-M shapes; use `cublaslt` for small-M shapes when cuBLASLt constraints are met. |
+| Other SMs | Use `cublaslt` when dtype and shape constraints are met. |
+
+Current cuBLASLt constraints are `M%4==0`, `N%16==0`, and `K%128==0`.
+`sm89` and `deep_gemm` produce BF16 output only. The SM90 small-M threshold is
+conservative because H20 profiling showed `deep_gemm` has high end-to-end
+wrapper/launch overhead for decode-like shapes even when the GPU kernel itself is fast.
+
+### FP8BlockScaleDynamicLinear (nn.Module)
+
+```python
+import torch
+import torch.nn as nn
+from tllm_linear_lite.fp8_blockscale_linear import FP8BlockScaleDynamicLinear
+
+linear = nn.Linear(5120, 5120, bias=True, device="cuda", dtype=torch.bfloat16)
+fp8_linear = FP8BlockScaleDynamicLinear.from_linear(linear, gemm_backend="auto")
+
+x = torch.randn(2, 128, 5120, device="cuda", dtype=torch.bfloat16)
+out = fp8_linear(x)
+```
+
+`FP8BlockScaleDynamicLinear` supports BF16 and FP16 logical dtypes. With
+`gemm_backend="auto"`, FP16 output falls back to cuBLASLt on SM89/SM90 because
+the specialized `sm89` and `deep_gemm` backends only support BF16 output.
+
 ### CUDA Prologue (amax + global_scale)
 
 ```python
@@ -223,6 +321,9 @@ python tests/test_quantize.py                        # quantize correctness + pe
 python tests/test_quantize.py --scale-rule mse       # adaptive 4/6 standalone benchmark
 python tests/test_nvfp4_gemm.py                      # GEMM multi-backend correctness
 python tests/test_nvfp4_linear.py                    # NVFP4DynamicLinear e2e correctness
+python tests/test_fp8_blockscale_quantize.py         # FP8 block-scale quantize correctness
+python tests/test_fp8_blockscale_gemm.py             # FP8 block-scale GEMM + resolver policy
+python tests/test_fp8_blockscale_linear.py           # FP8BlockScaleDynamicLinear e2e correctness
 ncu --set full -o report python tests/test_quantize.py --ncu  # NCU profiling
 ```
 
@@ -239,6 +340,7 @@ Derived from `tensorrt_llm/kernels/quantization.*`:
 - **Optimized** v1 kernel: 16 elements/thread with 256-bit vectorized load (LDG.E.128×2), increased ILP to hide L1TEX scoreboard stalls
 - **Added** FourOverSix adaptive 4/6 kernel (`opt_quantize_with_block_size_adaptive`): per-block fake-quant at r=6 and r=4, picks lower error (MSE/MAE/ABS_MAX); streaming design, ~40 R32 registers (launch_bounds 512×3)
 - **Added** `computeGlobalAmaxKernel` (single-kernel prologue): last-block reduction pattern — each CTA computes per-block amax via float4 load + `blockReduceMaxV2`, last CTA reduces all partials and writes both amax and `quantRange/amax`. No zero-init, no extra kernels, pre-allocated buffers. ~9 us raw / ~12 us end-to-end on B200 for M=128 K=6144.
+- **Added** FP8 block-scale quantize (`fp8_blockscale_quantize_op.cu`): activation 1x128 FP8 E4M3 with row-major or deep_gemm scale layouts, plus weight 128x128 FP8 E4M3 scales shared by all FP8 backends. Host-side checks reject SM<89 before launching the guarded kernels.
 - See comment blocks at top of each `.h` / `.cuh` / `.cu` file for detailed diff
 
 ### GEMM kernels (`gemm/`)
@@ -246,6 +348,9 @@ Derived from `tensorrt_llm/kernels/quantization.*`:
 - **CUTLASS** (`gemm/cutlass_fp4/`): copied from `kernels/cutlass_kernels/fp4_gemm/`, replaced all TRT-LLM headers with `trtllm_cutlass_compat.h`, removed MXFP8 dispatch/instantiations, created minimal `cutlass_type_conversion.h` (no NvInferRuntime.h). Covers SM100, SM103, SM120 with 51 kernel instantiations per dtype.
 - **cuBLASLt** (`cublaslt_fp4_gemm.cpp`): self-contained rewrite of `cublasFp4ScaledMM.cpp` + `cublasMMWrapper.cpp`, with inline handle management (no `opUtils.h` dependency)
 - **CUDA core** (`cuda_core_nvfp4_gemm.cu`): extracted from `cudaCoreGemmNVFP4.cu` + `cudaNvfp4MM.cpp`, replaced `NvInferRuntime.h`, `SizeType32`, `TllmToCutlassTypeAdapter` with local equivalents
+- **FP8 cuBLASLt** (`cublaslt_fp8_blockscale_gemm.cpp`): standalone FP8 BlockScale GEMM using VEC128 activation scales and BLK128x128 weight scales.
+- **FP8 SM89** (`sm89_fp8_blockscale_gemm_op.cu`, `ada_blockwise/`): vendored Ada CUTLASS/CUTE kernel wrapper, BF16 output only.
+- **FP8 SM90 deep_gemm** (`deep_gemm_fp8_blockscale_gemm_op.cu`, `deep_gemm/`): vendored Hopper deep_gemm NVRTC JIT path with a lite compatibility shim, BF16 output only.
 
 ### Cute DSL kernels (`tllm_linear_lite/cutedsl/`)
 
@@ -271,7 +376,12 @@ See comment blocks at top of each file for detailed diff from TRT-LLM originals.
 - [x] **Quantize kernel v1** -- `opt_quantize_with_block_size_v1`: 16 elements/thread, 256-bit vectorized load (LDG.E.128×2), increased ILP to hide L1TEX scoreboard stalls (~7 cycles, ~40% of CPI); `invokeFP4Quantization` gains optional `kernelVersion` param (0=v0, 1=v1, default=1); FP16/BF16→FP4 path only
 - [x] **FourOverSix adaptive 4/6 in native CUDA** -- `fp4_quantize(x, scale_rule="mse"|"mae"|"abs_max")` runs streaming adaptive kernel (`opt_quantize_with_block_size_adaptive`) that fake-quants each block at r=6 and r=4, picks lower error; uses `encode_scale=1536/amax`; `scaleRule` param plumbed through C++ dispatch and PyTorch op
 - [x] End-to-end NVFP4 Linear -- `NVFP4DynamicLinear` fused quantize + GEMM `nn.Module` (tllm + fouroversix quant backends)
+- [x] FP8 block-scale quantize -- 1x128 activation scales and 128x128 weight scales
+- [x] FP8 block-scale GEMM -- cuBLASLt, SM89, and SM90 deep_gemm backends
+- [x] FP8BlockScaleDynamicLinear -- dynamic activation quantize + FP8 GEMM `nn.Module`
+- [x] Shape- and dtype-aware FP8 auto dispatch -- avoids unsupported specialized backends and uses cuBLASLt for SM90 small-M fallback
 - [ ] Bias epilogue fusion for non-cuBLASLt backends (cutlass/cuda_core/cutedsl)
+- [ ] FP8 trtllm-gen backend for SM100/103
 
 ## License
 
