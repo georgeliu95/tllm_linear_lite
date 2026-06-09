@@ -42,6 +42,10 @@ Standalone modules for NVFP4 and FP8 block-scale Linear pipelines, extracted fro
 | `fp8_blockscale_quantize_weight(...)` | `tllm_linear_lite.quantize.fp8_blockscale` | FP8 128x128 weight quantize wrapper |
 | `fp8_blockscale_gemm(...)` | `tllm_linear_lite.fp8_blockscale_gemm` | Unified FP8 block-scale GEMM dispatch across cuBLASLt, SM89, and SM90 deep_gemm |
 | `FP8BlockScaleDynamicLinear` | `tllm_linear_lite.fp8_blockscale_linear` | End-to-end FP8 block-scale dynamic-quantized `nn.Linear` replacement |
+| `svdquant_decompose(...)` | `tllm_linear_lite.svdquant` | SVDQuant offline decomposition: smoothing + low-rank SVD + residual (functional core) |
+| `SVDQuantFP8BlockScaleLinear` | `tllm_linear_lite.svdquant_fp8_linear` | SVDQuant + FP8 block-scale `nn.Linear`: 16-bit low-rank branch absorbs outliers, FP8 residual GEMM |
+| `convert_to_svdquant_fp8(...)` | `tllm_linear_lite.svdquant_fp8_linear` | One-shot: recursively replace eligible `nn.Linear` in a model with SVDQuant+FP8 (load plain ckpt → quantize in place) |
+| `collect_act_scales(...)` / `act_scale_calibration(...)` | `tllm_linear_lite.svdquant_fp8_linear` | Optional calibration: gather per-input-channel activation magnitudes for SmoothQuant smoothing |
 
 ## Project Structure
 
@@ -56,6 +60,8 @@ tllm_linear_lite/
 │   ├── nvfp4_linear.py            # NVFP4DynamicLinear nn.Module (fused quantize + GEMM)
 │   ├── fp8_blockscale_gemm.py     # Unified FP8 block-scale GEMM dispatch
 │   ├── fp8_blockscale_linear.py   # FP8BlockScaleDynamicLinear nn.Module
+│   ├── svdquant.py                # SVDQuant decomposition (smoothing + low-rank SVD + residual)
+│   ├── svdquant_fp8_linear.py     # SVDQuantFP8BlockScaleLinear nn.Module (low-rank + FP8 residual)
 │   ├── quantize/                   # FP4 quantize Python API
 │   │   ├── __init__.py             # fp4_quantize(), FP8 exports, backend dispatch
 │   │   └── fp8_blockscale.py       # FP8 1x128 / 128x128 quantize wrappers
@@ -104,6 +110,7 @@ tllm_linear_lite/
     ├── test_fp8_blockscale_quantize.py # FP8 block-scale quantize correctness
     ├── test_fp8_blockscale_gemm.py     # FP8 block-scale GEMM correctness + dispatch policy
     ├── test_fp8_blockscale_linear.py   # FP8BlockScaleDynamicLinear correctness
+    ├── test_svdquant_fp8_linear.py      # SVDQuant+FP8 correctness + accuracy-vs-plain-FP8 benefit
     └── test_fouroversix/           # fouroversix integration example
         ├── fouroversix_example.py  # Quantize + GEMM with fouroversix
         ├── fouroversix.patch       # Patch for QuantizedTensor.to() method
@@ -302,6 +309,83 @@ out = fp8_linear(x)
 `gemm_backend="auto"`, FP16 output falls back to cuBLASLt on SM89/SM90 because
 the specialized `sm89` and `deep_gemm` backends only support BF16 output.
 
+### SVDQuant + FP8 BlockScale (SVDQuantFP8BlockScaleLinear)
+
+[SVDQuant](https://arxiv.org/abs/2411.05007) absorbs quantization-hard outliers
+into a small 16-bit low-rank branch so the residual quantizes cleanly. Here the
+residual is quantized with the FP8 block-scale path above. The decomposition is
+`Y = X @ W^T = (X/s) @ L^T + (X/s) @ R^T`, where `W_hat = W*s` is the smoothed
+weight, `L = lora_up @ lora_down` is its rank-`r` truncated SVD (kept in
+bf16/fp16), and `R = W_hat - L` is FP8-quantized. On a clean weight this matches
+plain FP8; on outlier-heavy weights it is markedly more accurate. No new CUDA
+kernels — the residual reuses the FP8 ops and the low-rank branch is a skinny
+`F.linear` pair.
+
+```python
+import torch
+import torch.nn as nn
+from tllm_linear_lite.svdquant_fp8_linear import SVDQuantFP8BlockScaleLinear
+
+linear = nn.Linear(4096, 4096, bias=True, device="cuda", dtype=torch.bfloat16)
+
+# Zero-calibration drop-in: pure SVD on the weight (no activation smoothing).
+svd = SVDQuantFP8BlockScaleLinear.from_linear(linear, rank=32)
+
+x = torch.randn(2, 128, 4096, device="cuda", dtype=torch.bfloat16)
+out = svd(x)  # [2, 128, 4096]
+
+# With calibrated per-input-channel activation magnitudes -> SmoothQuant-style
+# outlier migration (alpha balances activation vs weight ranges).
+act_scales = x.reshape(-1, 4096).float().abs().amax(dim=0)  # [K]
+svd_sq = SVDQuantFP8BlockScaleLinear.from_linear(
+    linear, rank=32, act_scales=act_scales, alpha=0.5,
+)
+
+# Fast construction for large layers (randomized low-rank SVD instead of exact).
+svd_fast = SVDQuantFP8BlockScaleLinear.from_linear(linear, rank=32, method="lowrank")
+```
+
+**One-shot model conversion** — load an ordinary (non-quantized) checkpoint, then
+SVDQuant every eligible `nn.Linear` in place:
+
+```python
+from tllm_linear_lite.svdquant_fp8_linear import (
+    convert_to_svdquant_fp8, collect_act_scales,
+)
+
+model = build_model().cuda().to(torch.bfloat16)
+model.load_state_dict(plain_checkpoint)        # ordinary fp16/bf16 weights
+
+# Zero-calibration (pure SVD per layer):
+convert_to_svdquant_fp8(model, rank=32)
+
+# Or with SmoothQuant smoothing: calibrate first, then convert.
+scales = collect_act_scales(model, calib_data)  # calib_data: iterable of model inputs
+convert_to_svdquant_fp8(model, rank=32, act_scales=scales, alpha=0.5)
+```
+
+`convert_to_svdquant_fp8` only replaces `nn.Linear` layers that satisfy the FP8
+constraints (`in_features % 128 == 0`, `out_features % 16 == 0`, bf16/fp16);
+others are left untouched. Use `skip_modules=` or `filter_fn=` to control which
+layers convert. For models with non-trivial forward signatures, drive the
+calibration yourself with the `act_scale_calibration(model)` context manager.
+
+The functional decomposition is also exposed for offline pipelines:
+
+```python
+from tllm_linear_lite.svdquant import svdquant_decompose
+
+# weight is [N, K] (nn.Linear convention); residual is NOT yet FP8-quantized.
+smooth, lora_down, lora_up, residual = svdquant_decompose(
+    linear.weight.data, act_scales=None, rank=32,
+)
+```
+
+> **Notes**: `rank=0` disables the low-rank branch (degenerates to plain FP8 on
+> the smoothed weight). bf16 is recommended; FP16 falls back to cuBLASLt on
+> SM89/SM90. The FP8 residual branch inherits the cuBLASLt `M%4==0`, `N%16==0`,
+> `K%128==0` constraints; the low-rank branch has no shape constraints.
+
 ### CUDA Prologue (amax + global_scale)
 
 ```python
@@ -324,6 +408,7 @@ python tests/test_nvfp4_linear.py                    # NVFP4DynamicLinear e2e co
 python tests/test_fp8_blockscale_quantize.py         # FP8 block-scale quantize correctness
 python tests/test_fp8_blockscale_gemm.py             # FP8 block-scale GEMM + resolver policy
 python tests/test_fp8_blockscale_linear.py           # FP8BlockScaleDynamicLinear e2e correctness
+python tests/test_svdquant_fp8_linear.py             # SVDQuant+FP8 e2e + accuracy-vs-plain-FP8 demo
 ncu --set full -o report python tests/test_quantize.py --ncu  # NCU profiling
 ```
 
@@ -380,6 +465,8 @@ See comment blocks at top of each file for detailed diff from TRT-LLM originals.
 - [x] FP8 block-scale GEMM -- cuBLASLt, SM89, and SM90 deep_gemm backends
 - [x] FP8BlockScaleDynamicLinear -- dynamic activation quantize + FP8 GEMM `nn.Module`
 - [x] Shape- and dtype-aware FP8 auto dispatch -- avoids unsupported specialized backends and uses cuBLASLt for SM90 small-M fallback
+- [x] **SVDQuant + FP8 block-scale** -- `SVDQuantFP8BlockScaleLinear`: smoothing + rank-`r` low-rank SVD branch (bf16) absorbs outliers, FP8-quantized residual GEMM; `svdquant_decompose` functional core; pure Python, reuses existing FP8 ops; optional `act_scales` smoothing and `method="lowrank"` fast SVD
+- [x] **One-shot SVDQuant conversion** -- `convert_to_svdquant_fp8(model, rank, act_scales=?)` recursively swaps eligible `nn.Linear` (load plain ckpt → quantize in place); `collect_act_scales` / `act_scale_calibration` gather per-channel activation magnitudes for SmoothQuant smoothing
 - [ ] Bias epilogue fusion for non-cuBLASLt backends (cutlass/cuda_core/cutedsl)
 - [ ] FP8 trtllm-gen backend for SM100/103
 

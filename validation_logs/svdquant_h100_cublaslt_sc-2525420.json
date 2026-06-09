@@ -1,0 +1,145 @@
+{
+  "cuda": "13.1",
+  "cwd": "/workspace",
+  "gpu": "NVIDIA H100 80GB HBM3",
+  "results": [
+    {
+      "backend": "cublaslt",
+      "cuda_gemm_vs_torch_dequant_gemm": {
+        "max_abs": 0.015625,
+        "mean_abs": 8.111695206025615e-05,
+        "rel_max": 0.004132230312137438
+      },
+      "k": 512,
+      "m": 128,
+      "module_vs_manual_gemm": {
+        "max_abs": 0.0,
+        "mean_abs": 0.0,
+        "rel_max": 0.0
+      },
+      "n": 512,
+      "name": "clean_small_cublaslt",
+      "plain_fp8_vs_dense": {
+        "max_abs": 0.171875,
+        "mean_abs": 0.029621848836541176,
+        "rel_max": 0.035714278293136975
+      },
+      "rank": 32,
+      "svdquant_improvement_vs_plain": 1.0035637918463547,
+      "svdquant_vs_dense": {
+        "max_abs": 0.1712646484375,
+        "mean_abs": 0.02612200751900673,
+        "rel_max": 0.03558745202078919
+      },
+      "theory_vs_dense": {
+        "max_abs": 1.430511474609375e-06,
+        "mean_abs": 1.741855726322683e-07,
+        "rel_max": 2.978005021579702e-07
+      }
+    },
+    {
+      "backend": "cublaslt",
+      "cuda_gemm_vs_torch_dequant_gemm": {
+        "max_abs": 0.03125,
+        "mean_abs": 8.686122600920498e-05,
+        "rel_max": 0.0077519360615352405
+      },
+      "k": 512,
+      "m": 128,
+      "module_vs_manual_gemm": {
+        "max_abs": 0.0,
+        "mean_abs": 0.0,
+        "rel_max": 0.0
+      },
+      "n": 512,
+      "name": "outlier_small_cublaslt",
+      "plain_fp8_vs_dense": {
+        "max_abs": 22.0,
+        "mean_abs": 2.313797950744629,
+        "rel_max": 0.03571428565630798
+      },
+      "rank": 32,
+      "svdquant_improvement_vs_plain": 10.999999996612,
+      "svdquant_vs_dense": {
+        "max_abs": 2.0,
+        "mean_abs": 0.1337701380252838,
+        "rel_max": 0.0032467532414825434
+      },
+      "theory_vs_dense": {
+        "max_abs": 0.000213623046875,
+        "mean_abs": 1.6699170373613015e-05,
+        "rel_max": 3.4709753513278156e-07
+      }
+    },
+    {
+      "backend": "cublaslt",
+      "cuda_gemm_vs_torch_dequant_gemm": {
+        "max_abs": 0.015625,
+        "mean_abs": 8.772093133302405e-05,
+        "rel_max": 0.0034722214506174554
+      },
+      "k": 512,
+      "m": 512,
+      "module_vs_manual_gemm": {
+        "max_abs": 0.0,
+        "mean_abs": 0.0,
+        "rel_max": 0.0
+      },
+      "n": 512,
+      "name": "outlier_large_m",
+      "plain_fp8_vs_dense": {
+        "max_abs": 23.0,
+        "mean_abs": 2.1878442764282227,
+        "rel_max": 0.0352760735655275
+      },
+      "rank": 32,
+      "svdquant_improvement_vs_plain": 5.74999999906275,
+      "svdquant_vs_dense": {
+        "max_abs": 4.0,
+        "mean_abs": 0.13614031672477722,
+        "rel_max": 0.0061349693157439125
+      },
+      "theory_vs_dense": {
+        "max_abs": 0.00030517578125,
+        "mean_abs": 1.751734089339152e-05,
+        "rel_max": 4.689534957872656e-07
+      }
+    },
+    {
+      "backend": "cublaslt",
+      "cuda_gemm_vs_torch_dequant_gemm": {
+        "max_abs": 0.015625,
+        "mean_abs": 8.721962512936443e-05,
+        "rel_max": 0.00370370282578896
+      },
+      "k": 512,
+      "m": 128,
+      "module_vs_manual_gemm": {
+        "max_abs": 0.0,
+        "mean_abs": 0.0,
+        "rel_max": 0.0
+      },
+      "n": 512,
+      "name": "act_outlier_smoothing",
+      "plain_fp8_vs_dense": {
+        "max_abs": 0.75,
+        "mean_abs": 0.10298614203929901,
+        "rel_max": 0.03773584715794479
+      },
+      "rank": 32,
+      "svdquant_improvement_vs_plain": 3.9999999995759996,
+      "svdquant_vs_dense": {
+        "max_abs": 0.1875,
+        "mean_abs": 0.030018961057066917,
+        "rel_max": 0.009433961789486198
+      },
+      "theory_vs_dense": {
+        "max_abs": 8.58306884765625e-06,
+        "mean_abs": 9.060375987246516e-07,
+        "rel_max": 4.3308618607424864e-07
+      }
+    }
+  ],
+  "sm": 90,
+  "torch": "2.11.0a0+eb65b36914.nv26.02"
+}
