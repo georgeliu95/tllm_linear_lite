@@ -22,7 +22,7 @@ best available backend.
                VEC128_32F / BLK128x128_32F). All SMs supported.
   - sm89:      SM89 (Ada) CUTLASS / CUTE blockwise kernel.
   - deep_gemm: SM90 (Hopper) DeepSeek deep_gemm NVRTC JIT kernel.
-  - trtllm_gen: [P4, not yet implemented] Blackwell trtllm-gen cubins.
+  - trtllm_gen: Blackwell SM100/SM103 trtllm-gen cubins (opt-in build).
 
 Each backend has its own activation-scale layout requirement:
   - cublaslt   needs scale layout "row_major"  : [M, K/128] row-major
@@ -68,7 +68,7 @@ _BACKEND_SF_LAYOUT = {
     "cublaslt": "row_major",
     "sm89": "deepgemm",
     "deep_gemm": "deepgemm",
-    "trtllm_gen": "trtllm_gen",  # [ceil(K/128), M] unpadded FP32 (proven AC-3; SM100/103 DeepSeek-FP8)
+    "trtllm_gen": "trtllm_gen",  # [ceil(K/128), M] unpadded FP32 (SM100/103 DeepSeek-FP8)
 }
 
 
