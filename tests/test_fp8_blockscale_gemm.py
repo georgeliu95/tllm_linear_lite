@@ -182,10 +182,7 @@ def test_dispatch_auto_matches_resolved_backend(device):
 
 
 def test_dispatch_rejects_unknown_backend(device):
-    """An unknown backend name is rejected with a clear ValueError.
-
-    (trtllm_gen is now implemented; it is no longer a reserved NotImplementedError.)
-    """
+    """An unknown backend name is rejected with a clear ValueError."""
     m, n, k = 16, 128, 128
     a = torch.randn(m, k, dtype=torch.bfloat16, device=device) / (k ** 0.5)
     b = torch.randn(n, k, dtype=torch.bfloat16, device=device) / (k ** 0.5)

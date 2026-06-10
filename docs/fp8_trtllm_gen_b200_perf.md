@@ -3,20 +3,20 @@
 Latency of the `trtllm_gen` FP8 block-scale GEMM backend on a single B200, measured
 with CUDA events (50 timed reps, 10 warmup) and reported as **median (IQR)** in ms.
 
-> **Note — why there is no cuBLASLt FP8 baseline.** A same-GPU cuBLASLt-FP8-vs-`trtllm_gen`
-> comparison is **architecturally impossible**, not merely unmeasured:
-> 1. `trtllm_gen` runs **only on SM100/SM103** — the op rejects every other SM (verified on an
->    H100/SM90 node: `test_trtllm_gen_rejects_unsupported_sm` passes, op errors "requires SM100/SM103").
-> 2. The lite cuBLASLt FP8 block-scale path uses the `VEC128_32F`/`BLK128x128_32F` scale modes
->    (Hopper-era; "Requires cuBLASLt 12.x"), which return `CUBLAS_STATUS_NOT_SUPPORTED` (error 15) on
->    SM100/B200 (`gemm/cublaslt_fp8_blockscale_gemm.cpp:305`).
+> **Note — cuBLASLt FP8 baseline is cross-GPU; a same-GPU one is impossible.** The two backends have
+> disjoint SM support, so they cannot be benchmarked on the same hardware:
+> 1. `trtllm_gen` runs **only on SM100/SM103** — the op rejects every other SM (verified on H100/SM90:
+>    `test_trtllm_gen_rejects_unsupported_sm` passes, op errors "requires SM100/SM103").
+> 2. The lite cuBLASLt FP8 block-scale path (`VEC128_32F`/`BLK128x128_32F` scale modes, Hopper-era)
+>    **works on SM90** (measured on H100, table below) but returns `CUBLAS_STATUS_NOT_SUPPORTED` on
+>    **SM100/B200** (`gemm/cublaslt_fp8_blockscale_gemm.cpp:305`) — an architecture boundary, confirmed
+>    with the identical CUDA 13.1 stack on both GPUs.
 >
-> So no single GPU runs both backends, and a same-hardware baseline cannot exist. As a comparative
-> anchor we report a **dense BF16 `torch.matmul`** reference (full precision, not cuBLASLt FP8) with
-> explicit deltas. First-call latency is reported separately from warmed latency. Takeaway: at these
-> compute-light shapes the FP8 path is *slower* than dense BF16 on B200 — FP8's win here is weight
-> memory (≈2× smaller weights), not raw GEMM latency; the FP8 latency advantage appears on
-> larger/weight-bound problems.
+> So the cuBLASLt FP8 baseline is reported **cross-GPU** (H100/SM90) and a **dense BF16 `torch.matmul`**
+> reference is given on B200. **No cross-backend speedup can be inferred** between the B200 `trtllm_gen`
+> and H100 cuBLASLt numbers — they are different GPUs. First-call latency is reported separately from
+> warmed latency. Takeaway: at these compute-light shapes trtllm_gen FP8 is ~1.2–1.7× slower than dense
+> BF16 on B200 — FP8's win here is weight memory (≈2× smaller weights), not raw GEMM latency.
 
 ## Environment
 
@@ -42,6 +42,20 @@ One-time **first call** (cold module load + first launch): **0.342 ms** (amortiz
 | 64 | 0.0366 ms (0.0022) | 0.0451 ms (0.0013) | 0.0512 ms (0.0014) | 0.0215 ms (0.0014) | 1.70× slower |
 | 4096 | 0.1018 ms (0.0033) | 0.1517 ms (0.0016) | 0.1564 ms (0.0011) | 0.0871 ms (0.0008) | 1.17× slower |
 
+## cuBLASLt FP8 baseline (cross-GPU: H100 / SM90, same CUDA 13.1 stack)
+
+The lite cuBLASLt FP8 block-scale op is `NOT_SUPPORTED` on B200/SM100, so it is measured on H100/SM90
+(driver 595.58.03, same container/toolkit), where its scale modes are supported. These run on a
+**different GPU** from the B200 `trtllm_gen` numbers above and are listed for reference only — **no
+cross-backend speedup can be inferred** (B200 is faster hardware than H100 to begin with).
+
+| M | cuBLASLt FP8 warmed op (H100/SM90) | trtllm_gen warmed op (B200/SM100) |
+|---:|---|---|
+| 64 | 0.0987 ms (IQR 0.0060) | 0.0366 ms — different GPU |
+| 4096 | 0.1815 ms (IQR 0.0046) | 0.1018 ms — different GPU |
+
+(M=7 omitted: the cuBLASLt path requires `M % 4 == 0`.) Raw: `validation_logs/trtllm_gen_b200_build/cublaslt_bench.json`.
+
 ## Reading the numbers
 
 - **Warmed direct op** is the GEMM kernel only (cubin already module-loaded). M=7→64 is roughly flat
@@ -51,5 +65,6 @@ One-time **first call** (cold module load + first launch): **0.342 ms** (amortiz
 - **Linear.forward()** adds only ~0.005 ms over the full path (reshape + dispatch).
 - **First call (0.342 ms)** is one-time; for decode-style repeated small-M calls, warm an op once at
   startup so it does not appear in per-token latency.
-- **cuBLASLt FP8 baseline**: not obtainable on B200 here (NOT_SUPPORTED); see Note. The dense BF16
-  reference shows FP8's latency is not a win at these shapes — its value is weight-memory reduction.
+- **cuBLASLt FP8 baseline**: measured cross-GPU on H100/SM90 (it is `NOT_SUPPORTED` on B200/SM100; see
+  Note and the cross-GPU table). No same-GPU comparison is possible; the dense BF16 reference is the
+  B200 latency anchor.
