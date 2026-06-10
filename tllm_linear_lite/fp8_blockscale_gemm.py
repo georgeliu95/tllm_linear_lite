@@ -119,20 +119,22 @@ def fp8_blockscale_gemm(
         act_fp8:      Activation FP8 E4M3 [M, K]
         weight_fp8:   Weight FP8 E4M3 [N, K]
         act_sf:       Activation scale factors, FP32. Layout depends on backend:
-                       - cublaslt:  [M, K/128] row-major (CUBLASLT VEC128_32F)
-                       - deep_gemm: [K/128, pad4(M)] row-major  (TRT-LLM)
+                       - cublaslt:   [M, K/128] row-major (CUBLASLT VEC128_32F)
+                       - deep_gemm:  [K/128, pad4(M)] row-major  (TRT-LLM)
+                       - trtllm_gen: [K/128, M] row-major, unpadded (Blackwell)
         weight_sf:    Weight scale factors, FP32 [N/128, K/128] row-major.
         output_dtype: Output dtype (default: bfloat16).
         bias:         Optional bias [N] in `output_dtype`. Added post-GEMM
-                      (no epilogue fusion in P1).
+                      (no epilogue fusion).
         backend:      "auto" or one of {cublaslt, sm89, deep_gemm, trtllm_gen}.
 
     Returns:
         Output tensor [M, N].
 
     Raises:
-        ValueError: If backend is unknown or shape constraints not met.
-        NotImplementedError: If backend is recognised but not yet implemented.
+        ValueError: If the backend name is unknown or shape constraints are not met.
+        RuntimeError: If a backend's op is not built into this extension, or the
+            backend rejects the SM / dtype / shape at the op boundary.
     """
     if output_dtype is None:
         output_dtype = torch.bfloat16

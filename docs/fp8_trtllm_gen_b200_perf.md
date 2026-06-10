@@ -3,14 +3,20 @@
 Latency of the `trtllm_gen` FP8 block-scale GEMM backend on a single B200, measured
 with CUDA events (50 timed reps, 10 warmup) and reported as **median (IQR)** in ms.
 
-> **Note.** First-call latency (cold `cuModuleLoadData` + first launch) is reported
-> separately from warmed latency. The planned **cuBLASLt FP8 baseline could not be measured**
-> on this platform: cuBLASLt FP8 block-scale returns `CUBLAS_STATUS_NOT_SUPPORTED` (error 15)
-> at `gemm/cublaslt_fp8_blockscale_gemm.cpp:305` in this container's cuBLAS on B200. As a
-> comparative anchor we instead report a **dense BF16 `torch.matmul`** reference (full precision,
-> not cuBLASLt FP8) with explicit deltas. Takeaway: at these compute-light shapes the FP8 path is
-> *slower* than dense BF16 on B200 — FP8's win here is weight memory (≈2× smaller weights), not
-> raw GEMM latency; FP8 latency advantage shows up on larger/weight-bound problems.
+> **Note — why there is no cuBLASLt FP8 baseline.** A same-GPU cuBLASLt-FP8-vs-`trtllm_gen`
+> comparison is **architecturally impossible**, not merely unmeasured:
+> 1. `trtllm_gen` runs **only on SM100/SM103** — the op rejects every other SM (verified on an
+>    H100/SM90 node: `test_trtllm_gen_rejects_unsupported_sm` passes, op errors "requires SM100/SM103").
+> 2. The lite cuBLASLt FP8 block-scale path uses the `VEC128_32F`/`BLK128x128_32F` scale modes
+>    (Hopper-era; "Requires cuBLASLt 12.x"), which return `CUBLAS_STATUS_NOT_SUPPORTED` (error 15) on
+>    SM100/B200 (`gemm/cublaslt_fp8_blockscale_gemm.cpp:305`).
+>
+> So no single GPU runs both backends, and a same-hardware baseline cannot exist. As a comparative
+> anchor we report a **dense BF16 `torch.matmul`** reference (full precision, not cuBLASLt FP8) with
+> explicit deltas. First-call latency is reported separately from warmed latency. Takeaway: at these
+> compute-light shapes the FP8 path is *slower* than dense BF16 on B200 — FP8's win here is weight
+> memory (≈2× smaller weights), not raw GEMM latency; the FP8 latency advantage appears on
+> larger/weight-bound problems.
 
 ## Environment
 
