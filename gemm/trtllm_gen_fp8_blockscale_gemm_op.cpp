@@ -58,6 +58,11 @@ at::Tensor trtllm_gen_fp8_blockscale_gemm(at::Tensor const& act_fp8, at::Tensor 
     // --- Device / dtype / contiguity ---
     TORCH_CHECK(act_fp8.is_cuda() && weight_fp8.is_cuda() && act_sf.is_cuda() && weight_sf.is_cuda(),
         "trtllm_gen_fp8_blockscale_gemm: all tensors must be CUDA tensors");
+    TORCH_CHECK(weight_fp8.device() == act_fp8.device() && act_sf.device() == act_fp8.device()
+            && weight_sf.device() == act_fp8.device(),
+        "trtllm_gen_fp8_blockscale_gemm: all tensors must be on the same CUDA device (got act=",
+        act_fp8.device(), ", weight=", weight_fp8.device(), ", act_sf=", act_sf.device(),
+        ", weight_sf=", weight_sf.device(), ")");
     TORCH_CHECK(act_fp8.is_contiguous() && weight_fp8.is_contiguous(), "act_fp8 and weight_fp8 must be contiguous");
     TORCH_CHECK(act_fp8.scalar_type() == at::ScalarType::Float8_e4m3fn, "act_fp8 must be FP8 E4M3");
     TORCH_CHECK(weight_fp8.scalar_type() == at::ScalarType::Float8_e4m3fn, "weight_fp8 must be FP8 E4M3");

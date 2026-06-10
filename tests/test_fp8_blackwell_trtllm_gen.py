@@ -111,7 +111,7 @@ def _make_inputs(m, n, k, device, dtype=torch.bfloat16):
 
 
 # --------------------------------------------------------------------------- #
-# AC-3: the proven layout is the one the quantizer emits for "trtllm_gen"
+# The activation scale layout the quantizer emits for "trtllm_gen".
 # --------------------------------------------------------------------------- #
 @requires_trtllm_gen
 @pytest.mark.parametrize("m", [7, 64, 128])
@@ -126,7 +126,7 @@ def test_trtllm_gen_layout_shape(m):
 
 
 # --------------------------------------------------------------------------- #
-# AC-2: direct-op correctness across the TRT-LLM shape matrix
+# Direct-op correctness across the TRT-LLM shape matrix.
 # --------------------------------------------------------------------------- #
 @requires_trtllm_gen
 @pytest.mark.parametrize("kn", _KN_SHAPES)
@@ -148,12 +148,12 @@ def test_trtllm_gen_matches_dequant_reference(kn, m):
 
     diff = (out.float() - ref).abs()
     rel = diff.max().item() / (ref.abs().max().item() + 1e-6)
-    # AC-2.1 directional default: dequant-reference relative error < 5%.
+    # Directional tolerance: dequant-reference relative error < 5%.
     assert rel < 0.05, f"max relative error {rel:.4f} too high (M={m}, K={k}, N={n})"
 
 
 # --------------------------------------------------------------------------- #
-# AC-2: workspace / module-cache stress (repeats, multiple shapes, two streams)
+# Workspace / module-cache stress (repeats, multiple shapes, two streams).
 # --------------------------------------------------------------------------- #
 @requires_trtllm_gen
 def test_trtllm_gen_stress_repeat_multishape_multistream():
@@ -179,7 +179,7 @@ def test_trtllm_gen_stress_repeat_multishape_multistream():
 
 
 # --------------------------------------------------------------------------- #
-# AC-2 negative: unsupported dtype / shape / non-contiguous raise clearly
+# Negative: unsupported dtype / shape / non-contiguous raise clearly.
 # --------------------------------------------------------------------------- #
 @requires_trtllm_gen
 def test_trtllm_gen_rejects_non_bf16_output():
@@ -201,7 +201,7 @@ def test_trtllm_gen_rejects_bad_n():
 
 
 # --------------------------------------------------------------------------- #
-# AC-3 negative: shape-incompatible wrong layout MUST raise;
+# Negative: shape-incompatible wrong layout MUST raise;
 # shape-compatible-but-wrong layout MUST fail the correctness check.
 # --------------------------------------------------------------------------- #
 @requires_trtllm_gen
@@ -237,7 +237,7 @@ def test_trtllm_gen_layout_sensitive():
 
 
 # --------------------------------------------------------------------------- #
-# AC-4: explicit dispatch through the public API works on supported hardware.
+# Explicit dispatch through the public API works on supported hardware.
 # --------------------------------------------------------------------------- #
 @requires_trtllm_gen
 def test_trtllm_gen_explicit_dispatch():
@@ -248,7 +248,7 @@ def test_trtllm_gen_explicit_dispatch():
 
 
 # --------------------------------------------------------------------------- #
-# AC-4 negative: when the op is NOT built, explicit backend raises a clear error.
+# Negative: when the op is NOT built, explicit backend raises a clear error.
 # (Runs on any node — exercises the dispatcher guard, not the kernel.)
 # --------------------------------------------------------------------------- #
 @pytest.mark.skipif(_OP_BUILT, reason="op is built; the not-built guard cannot be exercised")
@@ -260,3 +260,79 @@ def test_trtllm_gen_clear_error_when_not_built():
     bsf = torch.zeros(1, 2, dtype=torch.float32)
     with pytest.raises(RuntimeError, match="trtllm_gen"):
         fp8_blockscale_gemm(a, b, asf, bsf, backend="trtllm_gen")
+
+
+# --------------------------------------------------------------------------- #
+# Further op-level rejection coverage: K%128, non-contiguous, unsupported SM,
+# mixed device. These build shape-valid FP8 tensors directly (no quantizer) so
+# the op's own validation is exercised before any kernel launch.
+# --------------------------------------------------------------------------- #
+_OP = torch.ops.tllm_linear_lite
+
+
+def _valid_fp8_inputs(m, n, k, device):
+    a = torch.zeros(m, k, dtype=torch.float8_e4m3fn, device=device)
+    b = torch.zeros(n, k, dtype=torch.float8_e4m3fn, device=device)
+    a_sf = torch.ones(k // 128, m, dtype=torch.float32, device=device)
+    b_sf = torch.ones((n + 127) // 128, k // 128, dtype=torch.float32, device=device)
+    return a, b, a_sf, b_sf
+
+
+def _noncontig_like(t):
+    """A non-contiguous tensor with the same shape/dtype/device as `t`."""
+    wide = torch.zeros(t.shape[0], t.shape[1] * 2, dtype=t.dtype, device=t.device)
+    nc = wide[:, ::2]
+    assert not nc.is_contiguous() and tuple(nc.shape) == tuple(t.shape)
+    return nc
+
+
+@requires_trtllm_gen
+def test_trtllm_gen_rejects_bad_k():
+    device = torch.device("cuda")
+    # K=64 is not a multiple of 128 -> rejected before the runner launches.
+    a = torch.zeros(16, 64, dtype=torch.float8_e4m3fn, device=device)
+    b = torch.zeros(128, 64, dtype=torch.float8_e4m3fn, device=device)
+    a_sf = torch.ones(1, 16, dtype=torch.float32, device=device)
+    b_sf = torch.ones(1, 1, dtype=torch.float32, device=device)
+    with pytest.raises((RuntimeError, ValueError)):
+        _OP.trtllm_gen_fp8_blockscale_gemm(a, b, a_sf, b_sf, None)
+
+
+@requires_trtllm_gen
+@pytest.mark.parametrize("which", ["act", "weight", "act_sf", "weight_sf"])
+def test_trtllm_gen_rejects_noncontiguous(which):
+    device = torch.device("cuda")
+    a, b, a_sf, b_sf = _valid_fp8_inputs(64, 2112, 7168, device)
+    if which == "act":
+        a = _noncontig_like(a)
+    elif which == "weight":
+        b = _noncontig_like(b)
+    elif which == "act_sf":
+        a_sf = _noncontig_like(a_sf)
+    else:
+        b_sf = _noncontig_like(b_sf)
+    with pytest.raises((RuntimeError, ValueError)):
+        _OP.trtllm_gen_fp8_blockscale_gemm(a, b, a_sf, b_sf, None)
+
+
+@pytest.mark.skipif(
+    _SM in (100, 103) or not _OP_BUILT,
+    reason="exercises the non-SM100/103 rejection path; runs on a non-Blackwell node "
+    "with the op built (e.g. H100). On SM100/103 the op is supported, so nothing to reject.",
+)
+def test_trtllm_gen_rejects_unsupported_sm():
+    device = torch.device("cuda")
+    a, b, a_sf, b_sf = _valid_fp8_inputs(64, 2112, 7168, device)
+    with pytest.raises((RuntimeError, ValueError)):
+        _OP.trtllm_gen_fp8_blockscale_gemm(a, b, a_sf, b_sf, None)
+
+
+@pytest.mark.skipif(
+    not (_SM in (100, 103) and _OP_BUILT) or torch.cuda.device_count() < 2,
+    reason="mixed-device guard needs >= 2 CUDA devices",
+)
+def test_trtllm_gen_rejects_mixed_device():
+    a, b, a_sf, b_sf = _valid_fp8_inputs(64, 2112, 7168, torch.device("cuda:0"))
+    b_other = b.to("cuda:1")  # weight on a different device
+    with pytest.raises((RuntimeError, ValueError)):
+        _OP.trtllm_gen_fp8_blockscale_gemm(a, b_other, a_sf, b_sf, None)

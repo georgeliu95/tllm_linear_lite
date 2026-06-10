@@ -145,3 +145,30 @@ def test_svdquant_linear_trtllm_gen_matches_cublaslt():
     except RuntimeError as exc:
         pytest.skip(f"cuBLASLt FP8 blockscale unsupported on this platform: {exc}")
     assert _rel_err(out_tg, out_cb) < 0.02
+
+
+# --------------------------------------------------------------------------- #
+# gemm_backend="auto" must select trtllm_gen on SM100/103 and match explicit.
+# --------------------------------------------------------------------------- #
+@requires_trtllm_gen
+def test_dynamic_linear_auto_matches_explicit_trtllm_gen():
+    device = torch.device("cuda")
+    m, k, n = 64, 2048, 512
+    torch.manual_seed(5)
+    lin = nn.Linear(k, n, bias=True, dtype=torch.bfloat16, device=device)
+    x = torch.randn(m, k, dtype=torch.bfloat16, device=device) / (k ** 0.5)
+    out_auto = FP8BlockScaleDynamicLinear.from_linear(lin, gemm_backend="auto")(x)
+    out_explicit = FP8BlockScaleDynamicLinear.from_linear(lin, gemm_backend="trtllm_gen")(x)
+    torch.testing.assert_close(out_auto, out_explicit, rtol=0, atol=0)
+
+
+@requires_trtllm_gen
+def test_svdquant_linear_auto_matches_explicit_trtllm_gen():
+    device = torch.device("cuda")
+    m, k, n = 64, 2048, 512
+    torch.manual_seed(6)
+    lin = nn.Linear(k, n, bias=True, dtype=torch.bfloat16, device=device)
+    x = torch.randn(m, k, dtype=torch.bfloat16, device=device) / (k ** 0.5)
+    out_auto = SVDQuantFP8BlockScaleLinear.from_linear(lin, rank=32, gemm_backend="auto")(x)
+    out_explicit = SVDQuantFP8BlockScaleLinear.from_linear(lin, rank=32, gemm_backend="trtllm_gen")(x)
+    torch.testing.assert_close(out_auto, out_explicit, rtol=0, atol=0)

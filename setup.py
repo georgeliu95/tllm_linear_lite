@@ -35,6 +35,7 @@ import os
 from pathlib import Path
 
 from setuptools import find_packages, setup
+from setuptools.command.build_py import build_py as _build_py
 from torch.utils.cpp_extension import BuildExtension, CUDAExtension, CUDA_HOME
 
 # ---------------------------------------------------------------------------
@@ -270,6 +271,37 @@ ext_modules = [
 ]
 
 # ---------------------------------------------------------------------------
+# Wheel packaging: ship the vendored trtllm-gen payload inside the package
+# ---------------------------------------------------------------------------
+class _BuildPyVendorTrtllmGen(_build_py):
+    """When the trtllm_gen backend is built, copy its vendored payload (cubins,
+    export/compat headers, build helper, provenance) into
+    ``tllm_linear_lite/_vendor/`` in the build tree, so it ships inside the wheel
+    and is reachable via ``importlib.resources`` from an installed path.
+
+    Only runs for gate-on builds; gate-off wheels stay lean. The build-time cubin
+    extraction still reads the original ``gemm/trtllm_gen`` source tree, so this
+    copy is purely for the shipped/installed artifact.
+    """
+
+    def run(self):
+        super().run()
+        if not enable_trtllm_gen:
+            return
+        import shutil
+
+        dst_root = Path(self.build_lib) / "tllm_linear_lite" / "_vendor"
+        vend_dst = dst_root / "trtllm_gen"
+        if vend_dst.exists():
+            shutil.rmtree(vend_dst)
+        shutil.copytree(GEMM_DIR / "trtllm_gen", vend_dst)
+        shutil.copy2(
+            ROOT_DIR / "build_support" / "gen_trtllm_gen_cubin_aggregator.py",
+            dst_root / "gen_trtllm_gen_cubin_aggregator.py",
+        )
+
+
+# ---------------------------------------------------------------------------
 # Setup
 # ---------------------------------------------------------------------------
 setup(
@@ -281,7 +313,7 @@ setup(
     ),
     packages=find_packages(),
     ext_modules=ext_modules,
-    cmdclass={"build_ext": BuildExtension},
+    cmdclass={"build_ext": BuildExtension, "build_py": _BuildPyVendorTrtllmGen},
     python_requires=">=3.10",
     extras_require={
         "cutedsl": [
