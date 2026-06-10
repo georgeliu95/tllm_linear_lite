@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <algorithm>
 #include <vector>
 
 // clang-format off
@@ -214,7 +215,10 @@ void TrtllmGenGemmRunner::selectGemmConfig(int32_t m, int32_t n, int32_t k)
                 return optionsA.mNumSlicesForSplitK > optionsB.mNumSlicesForSplitK;
             }
 
-            return true;
+            // Configs tie on all sort keys: they are equivalent, so return false to satisfy
+            // std::sort's strict-weak-ordering (a "true" here makes comp(a,a) true → UB). Such
+            // configs are interchangeable for selection, so order among them does not matter.
+            return false;
         });
 
     for (auto const& configIndex : sortedIndices)
