@@ -24,9 +24,15 @@ Two scale-factor layouts are exposed via `sf_layout`:
   - "deepgemm" (value=1)
       activation scale shape [K/128, pad4(M)] row-major, FP32.
       Matches TRT-LLM deep_gemm SM90 path.
+  - "trtllm_gen"
+      activation scale shape [ceil(K/128), M] row-major, FP32, contiguous, with
+      no M padding. This is the layout the Blackwell trtllm-gen DeepSeek-FP8
+      (transposed-MMA-output) kernel consumes. Derived from the "deepgemm"
+      layout by slicing off the pad4(M) padding, mirroring TRT-LLM's
+      fp8_quantize_1x128 SM100 post-process.
 
 The 128x128 weight kernel always writes [N/128, K/128] row-major, which is
-compatible with both cuBLASLt and deep_gemm.
+compatible with cuBLASLt, deep_gemm, and the trtllm-gen weight-scale layout.
 """
 
 from __future__ import annotations
@@ -67,14 +73,25 @@ def fp8_blockscale_quantize_act(
         Tuple (fp8, scales):
           - fp8:    [M, K] FP8 E4M3 tensor
           - scales: FP32 tensor, shape depends on `sf_layout`:
-                    - "row_major":  [M,        K/128]
-                    - "deepgemm":   [K/128, pad4(M)]
+                    - "row_major":   [M,        K/128]
+                    - "deepgemm":    [K/128, pad4(M)]
+                    - "trtllm_gen":  [K/128, M]  (deepgemm with M padding removed)
     """
+    if sf_layout == "trtllm_gen":
+        # The Blackwell trtllm-gen kernel wants [ceil(K/128), M] contiguous FP32
+        # with no M padding. The native "deepgemm" path emits [K/128, pad4(M)];
+        # drop the padding columns (matches TRT-LLM fp8_quantize_1x128 on SM100).
+        fp8, scales = torch.ops.tllm_linear_lite.fp8_blockscale_quantize_1x128(
+            x, SF_LAYOUT_DEEPGEMM, use_ue8m0,
+        )
+        m = x.shape[0]
+        return fp8, scales[:, :m].contiguous()
+
     layout_int = _SF_LAYOUT_MAP.get(sf_layout)
     if layout_int is None:
         raise ValueError(
             f"Unknown sf_layout: {sf_layout!r}. "
-            f"Choose from {list(_SF_LAYOUT_MAP.keys())}."
+            f"Choose from {list(_SF_LAYOUT_MAP.keys()) + ['trtllm_gen']}."
         )
     return torch.ops.tllm_linear_lite.fp8_blockscale_quantize_1x128(
         x, layout_int, use_ue8m0,

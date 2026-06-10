@@ -124,7 +124,49 @@ fp4_sources = [
 ]
 
 enable_fp4 = _enable_fp4_sources()
-sources = fp8_sources + (fp4_sources if enable_fp4 else [])
+
+# ---------------------------------------------------------------------------
+# trtllm_gen Blackwell FP8 backend (opt-in, OFF by default)
+# ---------------------------------------------------------------------------
+# Host-C++ TrtllmGenGemmRunner + generated export interface + INCBIN-embedded
+# cubins. Build-gated via TLLM_LINEAR_LITE_ENABLE_TRTLLM_GEN so non-Blackwell /
+# CUDA 12.x installs build unchanged and need no zstd tooling.
+enable_trtllm_gen = os.environ.get("TLLM_LINEAR_LITE_ENABLE_TRTLLM_GEN", "0").strip() == "1"
+trtllm_gen_sources: list[str] = []
+trtllm_gen_include_dirs: list[str] = []
+trtllm_gen_cxx_flags: list[str] = []
+if enable_trtllm_gen:
+    import sys as _sys
+
+    _sys.path.insert(0, str(ROOT_DIR / "build_support"))
+    from gen_trtllm_gen_cubin_aggregator import generate as _gen_trtllm_gen_aggregator
+
+    _TRTLLM_GEN_DIR = GEMM_DIR / "trtllm_gen"
+    # Extract the vendored (git-LFS) cubins and emit the INCBIN aggregator .cpp.
+    _aggregator_cpp, _extract_dir = _gen_trtllm_gen_aggregator(
+        _TRTLLM_GEN_DIR / "trtllmGen_gemm_export" / "cubins",
+        ROOT_DIR / "build" / "trtllm_gen_gen",
+    )
+    trtllm_gen_sources = [
+        str(GEMM_DIR / "trtllm_gen_fp8_blockscale_gemm_op.cpp"),
+        str(_TRTLLM_GEN_DIR / "KernelRunner.cpp"),
+        _aggregator_cpp,
+    ]
+    trtllm_gen_include_dirs = [
+        str(_TRTLLM_GEN_DIR),
+        str(_TRTLLM_GEN_DIR / "trtllmGen_gemm_export"),
+        str(_TRTLLM_GEN_DIR / "lite_compat"),
+    ]
+    # The export tree self-defines its check/log macros under
+    # TLLM_GEN_EXPORT_INTERFACE; TLLM_ENABLE_CUDA enables the CUDA launch path.
+    # -Wa,-I lets the aggregator's `.incbin` find the extracted raw cubins.
+    trtllm_gen_cxx_flags = [
+        "-DTLLM_GEN_EXPORT_INTERFACE",
+        "-DTLLM_ENABLE_CUDA",
+        f"-Wa,-I{_extract_dir}",
+    ]
+
+sources = fp8_sources + (fp4_sources if enable_fp4 else []) + trtllm_gen_sources
 
 # ---------------------------------------------------------------------------
 # CUTLASS FP4 GEMM headers
@@ -169,16 +211,27 @@ if enable_fp4:
         "-DUSING_OSS_CUTLASS_FP4_GEMM",
     ])
 
+# trtllm_gen host sources (op wrapper, runner, cubin aggregator) need the
+# export-interface defines and the assembler include path for the cubin
+# aggregator's `.incbin`. No-op for the other .cpp sources.
+cxx_flags.extend(trtllm_gen_cxx_flags)
+
 # Let PyTorch's BuildExtension handle CUDA architectures via TORCH_CUDA_ARCH_LIST.
 # Set a default if not already in the environment.
 # NOTE: sm_100a (not sm_100) is required for Blackwell-specific instructions
 # used in FP4 kernels (e2m1 conversion PTX, __nv_fp8_e8m0, etc.).
 # The "a" suffix means architecture-specific (non-forward-compatible).
 if "TORCH_CUDA_ARCH_LIST" not in os.environ:
+    _archs = ["8.9", "9.0"]
     if enable_fp4:
-        os.environ["TORCH_CUDA_ARCH_LIST"] = "8.9;9.0;10.0a;12.0a"
-    else:
-        os.environ["TORCH_CUDA_ARCH_LIST"] = "8.9;9.0"
+        _archs += ["10.0a", "12.0a"]
+    if enable_trtllm_gen:
+        # Blackwell server SMs so the .cu device kernels (e.g. the FP8 quantizer)
+        # run on B200 (sm_100) / GB300 (sm_103) when this backend is enabled.
+        for _a in ("10.0a", "10.3a"):
+            if _a not in _archs:
+                _archs.append(_a)
+    os.environ["TORCH_CUDA_ARCH_LIST"] = ";".join(_archs)
 
 # Include paths.
 # GEMM_DIR is essential: NVRTC at runtime resolves <deep_gemm/...> includes
@@ -190,7 +243,7 @@ include_dirs = [
     str(CUTLASS_FP4_DIR),
     str(CUTLASS_INCLUDE),
     str(CUTLASS_TOOLS_INCLUDE),
-]
+] + trtllm_gen_include_dirs
 
 # ---------------------------------------------------------------------------
 # Library dependencies

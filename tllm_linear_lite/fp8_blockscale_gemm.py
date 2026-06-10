@@ -28,6 +28,7 @@ Each backend has its own activation-scale layout requirement:
   - cublaslt   needs scale layout "row_major"  : [M, K/128] row-major
   - sm89       needs scale layout "deepgemm"   : [K/128, pad4(M)] row-major
   - deep_gemm  needs scale layout "deepgemm"   : [K/128, pad4(M)] row-major
+  - trtllm_gen needs scale layout "trtllm_gen" : [K/128, M] row-major, unpadded
 
 Weight scales are layout-stable across all backends:
   - [N/128, K/128] row-major FP32.
@@ -67,7 +68,7 @@ _BACKEND_SF_LAYOUT = {
     "cublaslt": "row_major",
     "sm89": "deepgemm",
     "deep_gemm": "deepgemm",
-    "trtllm_gen": "row_major",  # P4 placeholder; revisit when implemented
+    "trtllm_gen": "trtllm_gen",  # [ceil(K/128), M] unpadded FP32 (proven AC-3; SM100/103 DeepSeek-FP8)
 }
 
 
@@ -87,6 +88,16 @@ def required_sf_layout(backend: str) -> str:
 def _get_sm_version() -> int:
     props = torch.cuda.get_device_properties(torch.cuda.current_device())
     return props.major * 10 + props.minor
+
+
+def _op_is_built(op_name: str) -> bool:
+    """Return True if ``op_name`` is registered under ``torch.ops.tllm_linear_lite``.
+
+    Optional, build-gated backends (e.g. ``trtllm_gen``) may be absent from a given
+    build; their op simply is not registered while the rest of the extension loads.
+    ``hasattr`` triggers torch's lazy op lookup and returns False when absent.
+    """
+    return hasattr(torch.ops.tllm_linear_lite, op_name)
 
 
 def fp8_blockscale_gemm(
@@ -141,9 +152,14 @@ def fp8_blockscale_gemm(
             act_fp8, weight_fp8, act_sf, weight_sf, output_dtype,
         )
     elif resolved == "trtllm_gen":
-        raise NotImplementedError(
-            "backend='trtllm_gen' is reserved for P4 (Blackwell trtllm-gen cubins). "
-            "Not yet implemented."
+        if not _op_is_built("trtllm_gen_fp8_blockscale_gemm"):
+            raise RuntimeError(
+                "backend='trtllm_gen' is not available in this build. Rebuild with "
+                "TLLM_LINEAR_LITE_ENABLE_TRTLLM_GEN=1 on a Blackwell (SM100/SM103) "
+                "CUDA 13.x toolchain to enable it."
+            )
+        out = torch.ops.tllm_linear_lite.trtllm_gen_fp8_blockscale_gemm(
+            act_fp8, weight_fp8, act_sf, weight_sf, output_dtype,
         )
     else:
         raise ValueError(
@@ -187,6 +203,22 @@ def _sm89_supported(sm: int, N: int, K: int, output_dtype: torch.dtype) -> bool:
 
 def _deep_gemm_supported(sm: int, N: int, K: int, output_dtype: torch.dtype) -> bool:
     return sm == 90 and output_dtype == torch.bfloat16 and N % 16 == 0 and K % 128 == 0
+
+
+def _trtllm_gen_supported(sm: int, N: int, K: int, output_dtype: torch.dtype) -> bool:
+    """Blackwell SM100/SM103 trtllm-gen FP8 path: BF16 output, N%16, K%128, op built.
+
+    Unlike cuBLASLt there is no M%4 constraint, so this is the only Blackwell FP8
+    block-scale path for odd / non-multiple-of-4 M (e.g. decode). Returns False when
+    the build-gated op is absent, so ``auto`` falls back to cuBLASLt cleanly.
+    """
+    return (
+        sm in (100, 103)
+        and output_dtype == torch.bfloat16
+        and N % 16 == 0
+        and K % 128 == 0
+        and _op_is_built("trtllm_gen_fp8_blockscale_gemm")
+    )
 
 
 def _format_backend_error(
@@ -264,6 +296,15 @@ def resolve_backend(
             return "cublaslt"
         if deep_gemm_ok:
             return "deep_gemm"
+        if cublaslt_ok:
+            return "cublaslt"
+        raise ValueError(_format_backend_error(backend, sm, M, N, K, output_dtype))
+
+    if sm in (100, 103):
+        # Prefer the Blackwell trtllm-gen FP8 path when built and the shape is
+        # supported (BF16, N%16, K%128); otherwise fall back to cuBLASLt.
+        if _trtllm_gen_supported(sm, N, K, output_dtype):
+            return "trtllm_gen"
         if cublaslt_ok:
             return "cublaslt"
         raise ValueError(_format_backend_error(backend, sm, M, N, K, output_dtype))

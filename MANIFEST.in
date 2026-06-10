@@ -1,0 +1,8 @@
+# Ship the vendored trtllm-gen GEMM export tree (headers + git-LFS cubins) and the
+# build helper in the sdist so a source build of the optional Blackwell FP8 backend
+# (TLLM_LINEAR_LITE_ENABLE_TRTLLM_GEN=1) is self-contained — no external TensorRT-LLM
+# checkout required.
+recursive-include gemm/trtllm_gen *.h *.cpp *.json *.md
+recursive-include gemm/trtllm_gen/trtllmGen_gemm_export/cubins *.cubin.tar.zst CUBINS.sha256
+include build_support/*.py
+include .gitattributes
