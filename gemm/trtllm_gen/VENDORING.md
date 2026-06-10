@@ -16,7 +16,7 @@ TensorRT-LLM checkout.
 
 ## Vendored verbatim (unmodified)
 
-- `KernelRunner.cpp`, `KernelRunner.h` — the `TrtllmGenGemmRunner` boundary.
+- `KernelRunner.h` — the `TrtllmGenGemmRunner` boundary (header, verbatim).
 - `trtllmGen_gemm_export/` — generated GEMM export interface:
   - `GemmInterface.h`, `GemmOptions.h`, `KernelMetaInfo.h`, `KernelParams.h`,
     `KernelParamsDecl.h`, `KernelTraits.h`, `Enums.h`, `TmaDescriptor.h`, `config.json`
@@ -38,6 +38,15 @@ standalone (no dependency on TRT-LLM's logging / exception / cuda-utils machiner
 
 (`TLLM_CHECK_ERROR` / `TLLM_LOG_*` are self-defined inside `GemmOptions.h` under
 `TLLM_GEN_EXPORT_INTERFACE`, so they need no compat shim.)
+
+## Local modifications (correctness fixes on top of upstream)
+
+- `KernelRunner.cpp` — two minimal fixes to the otherwise-verbatim upstream file:
+  - Added `#include <algorithm>` for `std::sort` (upstream relied on a transitive include).
+  - `selectGemmConfig`'s `std::sort` comparator now returns `false` (was `true`) when two configs
+    tie on all sort keys, to satisfy `std::sort`'s strict-weak-ordering requirement (a `true` here
+    makes `comp(a, a)` true → undefined behavior). Tied configs are interchangeable for selection,
+    so this does not change which kernel is chosen.
 
 ## Build
 
