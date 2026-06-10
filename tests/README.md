@@ -369,7 +369,8 @@ compares against an FP32 reference matmul.
 | SM89 backend | SM89 only | `sm89` output matches FP32 reference |
 | deep_gemm backend | SM90 only | `deep_gemm` output matches FP32 reference |
 | resolver policy | no target GPU required | SM90 small-M falls back to `cublaslt`; SM90 large-M BF16 uses `deep_gemm`; FP16 output falls back to `cublaslt`; SM89 falls back to `cublaslt` when `N%128!=0` |
-| unimplemented backend | any supported SM | `trtllm_gen` raises `NotImplementedError` |
+| unknown backend | any supported SM | an unknown backend name raises `ValueError` |
+| trtllm_gen backend | SM100/103 + gate-on build | covered in `tests/test_fp8_blackwell_trtllm_gen.py` (build/hardware-gated) |
 
 ### Example
 
