@@ -181,15 +181,15 @@ def test_dispatch_auto_matches_resolved_backend(device):
     torch.testing.assert_close(out_auto, out_explicit, rtol=0, atol=0)
 
 
-def test_dispatch_rejects_unimplemented_backend(device):
-    """trtllm_gen is the only backend reserved as NotImplementedError now."""
+def test_dispatch_rejects_unknown_backend(device):
+    """An unknown backend name is rejected with a clear ValueError."""
     m, n, k = 16, 128, 128
     a = torch.randn(m, k, dtype=torch.bfloat16, device=device) / (k ** 0.5)
     b = torch.randn(n, k, dtype=torch.bfloat16, device=device) / (k ** 0.5)
     a_fp8, a_sf = fp8_blockscale_quantize_act(a, sf_layout="row_major")
     b_fp8, b_sf = fp8_blockscale_quantize_weight(b)
-    with pytest.raises(NotImplementedError):
-        fp8_blockscale_gemm(a_fp8, b_fp8, a_sf, b_sf, backend="trtllm_gen")
+    with pytest.raises(ValueError):
+        fp8_blockscale_gemm(a_fp8, b_fp8, a_sf, b_sf, backend="definitely_not_a_backend")
 
 
 @pytest.mark.skipif(_sm_version() != 89, reason="sm89 backend requires Ada (SM89)")
@@ -219,6 +219,11 @@ def test_resolve_backend_follows_sm_version(device):
         assert resolved == "sm89"
     elif sm == 90:
         assert resolved == "deep_gemm"
+    elif sm in (100, 103) and hasattr(
+        torch.ops.tllm_linear_lite, "trtllm_gen_fp8_blockscale_gemm"
+    ):
+        # Blackwell with the trtllm_gen op built: BF16 + N%16 + K%128 -> trtllm_gen.
+        assert resolved == "trtllm_gen"
     else:
         assert resolved == "cublaslt"
 
