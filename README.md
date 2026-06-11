@@ -24,6 +24,7 @@ Standalone modules for NVFP4 and FP8 block-scale Linear pipelines, extracted fro
 | `torch.ops.tllm_linear_lite.cublaslt_fp8_blockscale_gemm` | `(a, b, scale_a, scale_b, out_dtype?) -> Tensor` | cuBLASLt FP8 BlockScale GEMM, FP16/BF16/FP32 output |
 | `torch.ops.tllm_linear_lite.sm89_fp8_blockscale_gemm` | `(a, b, scale_a, scale_b, out_dtype?) -> Tensor` | SM89 Ada FP8 BlockScale GEMM, BF16 output |
 | `torch.ops.tllm_linear_lite.deep_gemm_fp8_blockscale_gemm` | `(a, b, scale_a, scale_b, out_dtype?) -> Tensor` | SM90 Hopper deep_gemm FP8 BlockScale GEMM, BF16 output |
+| `torch.ops.tllm_linear_lite.trtllm_gen_fp8_blockscale_gemm` | `(act_fp8, weight_fp8, act_sf, weight_sf, out_dtype?) -> Tensor` | Blackwell SM100/SM103 trtllm-gen FP8 BlockScale GEMM, BF16 output. **Opt-in build** (`TLLM_LINEAR_LITE_ENABLE_TRTLLM_GEN=1`); once built, `auto` selects it on SM100/103 for BF16 (validated on B200). Activation scale layout is `[ceil(K/128), M]`. (SM120 cubins are embedded but SM120 GeForce is **not** supported.) |
 
 ### Python API
 
@@ -38,9 +39,9 @@ Standalone modules for NVFP4 and FP8 block-scale Linear pipelines, extracted fro
 | `triton_amax(...)` | `tllm_linear_lite.amax` | Global absolute maximum with autotuning (legacy, slower than cuda_prologue) |
 | `triton_amax_partial(...)` | `tllm_linear_lite.amax` | Block-level partial amax (no final reduction) |
 | `NVFP4DynamicLinear` | `tllm_linear_lite.nvfp4_linear` | End-to-end W4A4 dynamic-quantized `nn.Linear` replacement (tllm or fouroversix quant, auto GEMM dispatch) |
-| `fp8_blockscale_quantize_act(...)` | `tllm_linear_lite.quantize.fp8_blockscale` | FP8 1x128 activation quantize wrapper with row-major or deep_gemm scale layout |
+| `fp8_blockscale_quantize_act(...)` | `tllm_linear_lite.quantize.fp8_blockscale` | FP8 1x128 activation quantize wrapper with `row_major`, `deepgemm`, or `trtllm_gen` scale layout |
 | `fp8_blockscale_quantize_weight(...)` | `tllm_linear_lite.quantize.fp8_blockscale` | FP8 128x128 weight quantize wrapper |
-| `fp8_blockscale_gemm(...)` | `tllm_linear_lite.fp8_blockscale_gemm` | Unified FP8 block-scale GEMM dispatch across cuBLASLt, SM89, and SM90 deep_gemm |
+| `fp8_blockscale_gemm(...)` | `tllm_linear_lite.fp8_blockscale_gemm` | Unified FP8 block-scale GEMM dispatch across cuBLASLt, SM89, SM90 deep_gemm, and (experimental, opt-in) Blackwell SM100/103 trtllm-gen |
 | `FP8BlockScaleDynamicLinear` | `tllm_linear_lite.fp8_blockscale_linear` | End-to-end FP8 block-scale dynamic-quantized `nn.Linear` replacement |
 | `svdquant_decompose(...)` | `tllm_linear_lite.svdquant` | SVDQuant offline decomposition: smoothing + low-rank SVD + residual (functional core) |
 | `SVDQuantFP8BlockScaleLinear` | `tllm_linear_lite.svdquant_fp8_linear` | SVDQuant + FP8 block-scale `nn.Linear`: 16-bit low-rank branch absorbs outliers, FP8 residual GEMM |

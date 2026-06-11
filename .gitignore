@@ -4,6 +4,11 @@ __pycache__/
 *.ncu-rep
 *.txt
 build/
+dist/
 *.egg-info/
 .pytest_cache/
 *.sqlite
+
+# RLCR loop state and generated validation output
+.humanize/
+validation_logs/
