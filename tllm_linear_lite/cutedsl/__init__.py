@@ -16,7 +16,7 @@
 Cute DSL NVFP4 GEMM backend for tllm_linear_lite.
 
 Requires optional dependencies:
-    pip install nvidia-cutlass-dsl>=4.3.4 cuda-core apache-tvm-ffi==0.1.6
+    pip install "nvidia-cutlass-dsl[cu13]>=4.5.2" cuda-core apache-tvm-ffi==0.1.6
 
 Usage:
     from tllm_linear_lite.cutedsl import IS_CUTLASS_DSL_AVAILABLE
@@ -42,5 +42,5 @@ else:
     except ImportError as e:
         logger.warning(
             f"cutlass DSL is not available: {e}. "
-            f"Install with: pip install nvidia-cutlass-dsl>=4.3.4 cuda-core apache-tvm-ffi==0.1.6"
+            f"Install with: pip install 'nvidia-cutlass-dsl[cu13]>=4.5.2' cuda-core apache-tvm-ffi==0.1.6"
         )

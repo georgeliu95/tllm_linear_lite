@@ -318,7 +318,13 @@ def test_explicit_resolved_matches_auto(device):
                 reason="sm89 backend requires Ada (SM89)",
             ),
         ),
-        "cublaslt",
+        pytest.param(
+            "cublaslt",
+            marks=pytest.mark.skipif(
+                torch.cuda.is_available() and _sm_version() in (100, 103),
+                reason="cuBLASLt FP8 blockscale is not supported on Blackwell",
+            ),
+        ),
     ],
 )
 def test_per_backend(backend, device):
@@ -339,6 +345,11 @@ def test_fp16_falls_back_to_cublaslt(device):
     svd = SVDQuantFP8BlockScaleLinear.from_linear(linear, rank=16, gemm_backend="auto")
 
     x = torch.randn(16, in_f, dtype=torch.float16, device=device)
+    if _sm_version() in (100, 103):
+        with pytest.raises(ValueError, match="No FP8 blockscale GEMM backend"):
+            svd(x)
+        return
+
     out = svd(x)
     assert out.shape == (16, out_f)
     assert out.dtype == torch.float16

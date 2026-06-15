@@ -49,6 +49,12 @@ def _sm_version() -> int:
     return props.major * 10 + props.minor
 
 
+requires_cublaslt_blockscale = pytest.mark.skipif(
+    torch.cuda.is_available() and _sm_version() in (100, 103),
+    reason="cuBLASLt VEC128/BLK128x128 block-scale is not supported on Blackwell",
+)
+
+
 @pytest.fixture(scope="module")
 def device():
     if not torch.cuda.is_available():
@@ -126,6 +132,7 @@ def _run_one(m, n, k, dtype, device):
     ],
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
+@requires_cublaslt_blockscale
 def test_cublaslt_fp8_blockscale_gemm_matches_reference(shape, dtype, device):
     m, n, k = shape
     if k % 128 != 0:
@@ -154,6 +161,7 @@ def _quant_for(m, n, k, dtype, device):
 
 
 @pytest.mark.parametrize("out_dtype", [torch.float16, torch.bfloat16, torch.float32])
+@requires_cublaslt_blockscale
 def test_cublaslt_fp8_blockscale_gemm_output_dtype(out_dtype, device):
     a_fp8, b_fp8, a_sf, b_sf = _quant_for(64, 256, 256, torch.bfloat16, device)
     out = fp8_blockscale_gemm(
@@ -269,6 +277,19 @@ def test_resolve_backend_auto_policy_without_cuda():
         )
         == "cublaslt"
     )
+    if hasattr(torch.ops.tllm_linear_lite, "trtllm_gen_fp8_blockscale_gemm"):
+        assert (
+            resolve_backend(
+                "auto", M=128, N=5120, K=5120,
+                output_dtype=torch.bfloat16, sm=100,
+            )
+            == "trtllm_gen"
+        )
+    with pytest.raises(ValueError, match="No FP8 blockscale GEMM backend"):
+        resolve_backend(
+            "auto", M=128, N=5120, K=5120,
+            output_dtype=torch.float16, sm=100,
+        )
 
     with pytest.raises(ValueError, match="No FP8 blockscale GEMM backend"):
         resolve_backend(
@@ -277,6 +298,7 @@ def test_resolve_backend_auto_policy_without_cuda():
         )
 
 
+@requires_cublaslt_blockscale
 def test_gemm_with_bias(device):
     m, n, k = 32, 128, 128
     a = torch.randn(m, k, dtype=torch.bfloat16, device=device) / (k ** 0.5)
