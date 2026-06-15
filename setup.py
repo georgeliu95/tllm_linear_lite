@@ -32,6 +32,7 @@ After building, use the ops as:
 
 import json
 import os
+import subprocess
 from pathlib import Path
 
 from setuptools import find_packages, setup
@@ -71,6 +72,23 @@ def _parse_cuda_version() -> tuple[int, int] | None:
                     parts = token.split(".")
                     return int(parts[0]), int(parts[1])
         except (OSError, ValueError, IndexError):
+            pass
+
+    nvcc = cuda_home / "bin" / "nvcc"
+    if nvcc.exists():
+        try:
+            text = subprocess.check_output(
+                [str(nvcc), "--version"],
+                encoding="utf-8",
+                stderr=subprocess.STDOUT,
+            )
+            for line in text.splitlines():
+                if "release " not in line:
+                    continue
+                release = line.split("release ", 1)[1].split(",", 1)[0]
+                parts = release.split(".")
+                return int(parts[0]), int(parts[1])
+        except (OSError, subprocess.SubprocessError, ValueError, IndexError):
             pass
 
     return None
@@ -246,6 +264,17 @@ include_dirs = [
     str(CUTLASS_TOOLS_INCLUDE),
 ] + trtllm_gen_include_dirs
 
+
+def _env_paths(name: str) -> list[str]:
+    value = os.environ.get(name, "")
+    if not value:
+        return []
+    return [path for path in value.split(os.pathsep) if path]
+
+
+include_dirs += _env_paths("TLLM_LINEAR_LITE_EXTRA_INCLUDE_DIRS")
+library_dirs = _env_paths("TLLM_LINEAR_LITE_EXTRA_LIBRARY_DIRS")
+
 # ---------------------------------------------------------------------------
 # Library dependencies
 # ---------------------------------------------------------------------------
@@ -262,6 +291,7 @@ ext_modules = [
         name="tllm_linear_lite._C",
         sources=sources,
         include_dirs=include_dirs,
+        library_dirs=library_dirs,
         libraries=libraries,
         extra_compile_args={
             "cxx": cxx_flags,
@@ -317,7 +347,7 @@ setup(
     python_requires=">=3.10",
     extras_require={
         "cutedsl": [
-            "nvidia-cutlass-dsl>=4.3.4",
+            "nvidia-cutlass-dsl[cu13]>=4.5.2",
             "cuda-core",
             "apache-tvm-ffi==0.1.6",
         ],

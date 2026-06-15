@@ -43,7 +43,8 @@
 
 # This file is copied and modified from cutlass example https://github.com/NVIDIA/cutlass/blob/main/examples/python/CuTeDSL/blackwell/dense_blockscaled_gemm_persistent.py
 # [tllm_linear_lite] Copied from TensorRT-LLM _torch/cute_dsl_kernels/blackwell/dense_blockscaled_gemm_persistent.py.
-# No modifications needed -- file uses only relative imports (.utils, .custom_pipeline) and cutlass DSL.
+# [tllm_linear_lite] Prefer the installed Cutlass DSL SM100 pipeline classes;
+# fall back to the older vendored copy for older DSL packages.
 
 from typing import Optional, Tuple, Type, Union
 
@@ -56,9 +57,20 @@ import cutlass.utils.blackwell_helpers as sm100_utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
-from .custom_pipeline import PipelineTmaUmma, PipelineUmmaAsync
+try:
+    from cutlass.pipeline import PipelineTmaUmma, PipelineUmmaAsync
+except ImportError:  # pragma: no cover - compatibility with older Cutlass DSL
+    from .custom_pipeline import PipelineTmaUmma, PipelineUmmaAsync
 from .utils import (TRTLLM_ENABLE_PDL, griddepcontrol_launch_dependents,
                     griddepcontrol_wait, is_power_of_2)
+
+
+if hasattr(cute.arch, "ProxyKind"):
+    _FENCE_PROXY_KIND = cute.arch.ProxyKind.async_shared
+    _FENCE_PROXY_SPACE = cute.arch.SharedSpace.shared_cta
+else:
+    _FENCE_PROXY_KIND = "async.shared"
+    _FENCE_PROXY_SPACE = "cta"
 
 
 class Sm100BlockScaledPersistentDenseGemmKernel:
@@ -1417,8 +1429,8 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                     )
                     # Fence and barrier to make sure shared memory store is visible to TMA store
                     cute.arch.fence_proxy(
-                        cute.arch.ProxyKind.async_shared,
-                        space=cute.arch.SharedSpace.shared_cta,
+                        _FENCE_PROXY_KIND,
+                        space=_FENCE_PROXY_SPACE,
                     )
                     epilog_threads = 32 * len(self.epilog_warp_id)
                     cute.arch.barrier(

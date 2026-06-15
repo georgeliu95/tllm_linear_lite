@@ -19,7 +19,8 @@ Dispatches FP8 1x128 (activation) / 128x128 (weight) block-scaled GEMM to the
 best available backend.
 
   - cublaslt:  cuBLASLt BlockScaleGemm API (CUDA_R_8F_E4M3 +
-               VEC128_32F / BLK128x128_32F). All SMs supported.
+               VEC128_32F / BLK128x128_32F). Supported where cuBLASLt exposes
+               those Hopper-era block-scale modes (not SM100/SM103).
   - sm89:      SM89 (Ada) CUTLASS / CUTE blockwise kernel.
   - deep_gemm: SM90 (Hopper) DeepSeek deep_gemm NVRTC JIT kernel.
   - trtllm_gen: Blackwell SM100/SM103 trtllm-gen cubins (opt-in build).
@@ -62,6 +63,7 @@ _CUBLASLT_OUTPUT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 # decode/small-M shapes even though the kernel itself is fast. Prefer cuBLASLt
 # for those shapes when cuBLASLt can run them.
 _DEEP_GEMM_MIN_M = 512
+_BLACKWELL_SMS = (100, 103)
 
 # Activation-scale layout required by each backend.
 _BACKEND_SF_LAYOUT = {
@@ -142,6 +144,13 @@ def fp8_blockscale_gemm(
     resolved = _resolve_backend(backend, act_fp8, weight_fp8, output_dtype)
 
     if resolved == "cublaslt":
+        if _get_sm_version() in _BLACKWELL_SMS:
+            raise RuntimeError(
+                "backend='cublaslt' uses cuBLASLt VEC128/BLK128x128 block-scale "
+                "modes, which are not supported on Blackwell SM100/SM103. Use "
+                "backend='trtllm_gen' or backend='auto' with "
+                "TLLM_LINEAR_LITE_ENABLE_TRTLLM_GEN=1."
+            )
         out = torch.ops.tllm_linear_lite.cublaslt_fp8_blockscale_gemm(
             act_fp8, weight_fp8, act_sf, weight_sf, output_dtype,
         )
@@ -190,9 +199,10 @@ def _resolve_backend(
     )
 
 
-def _cublaslt_supported(M: int, N: int, K: int, output_dtype: torch.dtype) -> bool:
+def _cublaslt_supported(sm: int, M: int, N: int, K: int, output_dtype: torch.dtype) -> bool:
     return (
-        output_dtype in _CUBLASLT_OUTPUT_DTYPES
+        sm not in _BLACKWELL_SMS
+        and output_dtype in _CUBLASLT_OUTPUT_DTYPES
         and M % 4 == 0
         and N % 16 == 0
         and K % 128 == 0
@@ -235,9 +245,10 @@ def _format_backend_error(
         "No FP8 blockscale GEMM backend is available for "
         f"backend={backend!r}, sm={sm}, M={M}, N={N}, K={K}, output_dtype={output_dtype}. "
         "Constraints: cublaslt requires output dtype in {float16,bfloat16,float32}, "
-        "M%4==0, N%16==0, K%128==0; sm89 requires SM89, bfloat16 output, "
+        "non-Blackwell SM, M%4==0, N%16==0, K%128==0; sm89 requires SM89, bfloat16 output, "
         "N%128==0, K%128==0; deep_gemm requires SM90, bfloat16 output, "
-        "N%16==0, K%128==0."
+        "N%16==0, K%128==0; trtllm_gen requires SM100/SM103, bfloat16 output, "
+        "N%16==0, K%128==0, and TLLM_LINEAR_LITE_ENABLE_TRTLLM_GEN=1."
     )
 
 
@@ -282,7 +293,7 @@ def resolve_backend(
     if output_dtype is None:
         output_dtype = torch.bfloat16
 
-    cublaslt_ok = _cublaslt_supported(M, N, K, output_dtype)
+    cublaslt_ok = _cublaslt_supported(sm, M, N, K, output_dtype)
     sm89_ok = _sm89_supported(sm, N, K, output_dtype)
     deep_gemm_ok = _deep_gemm_supported(sm, N, K, output_dtype)
 

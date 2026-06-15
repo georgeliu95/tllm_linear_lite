@@ -33,7 +33,9 @@ After building, the following PyTorch ops are available:
 High-level Python APIs (import directly from submodules):
     from tllm_linear_lite.nvfp4_linear import NVFP4DynamicLinear
     from tllm_linear_lite.fp8_blockscale_linear import FP8BlockScaleDynamicLinear
+    from tllm_linear_lite.svdquant_linear import SVDQuantLinear, convert_to_svdquant
     from tllm_linear_lite.svdquant_fp8_linear import SVDQuantFP8BlockScaleLinear
+    from tllm_linear_lite.svdquant_nvfp4_linear import SVDQuantNVFP4Linear
     from tllm_linear_lite.svdquant_fp8_linear import convert_to_svdquant_fp8  # one-shot model conversion
     from tllm_linear_lite.svdquant_fp8_linear import collect_act_scales       # optional smoothing calibration
     from tllm_linear_lite.svdquant import svdquant_decompose

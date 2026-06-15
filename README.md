@@ -44,7 +44,9 @@ Standalone modules for NVFP4 and FP8 block-scale Linear pipelines, extracted fro
 | `fp8_blockscale_gemm(...)` | `tllm_linear_lite.fp8_blockscale_gemm` | Unified FP8 block-scale GEMM dispatch across cuBLASLt, SM89, SM90 deep_gemm, and (experimental, opt-in) Blackwell SM100/103 trtllm-gen |
 | `FP8BlockScaleDynamicLinear` | `tllm_linear_lite.fp8_blockscale_linear` | End-to-end FP8 block-scale dynamic-quantized `nn.Linear` replacement |
 | `svdquant_decompose(...)` | `tllm_linear_lite.svdquant` | SVDQuant offline decomposition: smoothing + low-rank SVD + residual (functional core) |
+| `SVDQuantLinear` / `convert_to_svdquant(...)` | `tllm_linear_lite.svdquant_linear` | Backend-selecting SVDQuant factory: `backend="fp8_blockscale"` or `backend="nvfp4_fused"` |
 | `SVDQuantFP8BlockScaleLinear` | `tllm_linear_lite.svdquant_fp8_linear` | SVDQuant + FP8 block-scale `nn.Linear`: 16-bit low-rank branch absorbs outliers, FP8 residual GEMM |
+| `SVDQuantNVFP4Linear` | `tllm_linear_lite.svdquant_nvfp4_linear` | SVDQuant + fused NVFP4 Cute DSL `nn.Linear` backend (B200/SM100+, bf16, static activation scale) |
 | `convert_to_svdquant_fp8(...)` | `tllm_linear_lite.svdquant_fp8_linear` | One-shot: recursively replace eligible `nn.Linear` in a model with SVDQuant+FP8 (load plain ckpt → quantize in place) |
 | `collect_act_scales(...)` / `act_scale_calibration(...)` | `tllm_linear_lite.svdquant_fp8_linear` | Optional calibration: gather per-input-channel activation magnitudes for SmoothQuant smoothing |
 
@@ -62,7 +64,9 @@ tllm_linear_lite/
 │   ├── fp8_blockscale_gemm.py     # Unified FP8 block-scale GEMM dispatch
 │   ├── fp8_blockscale_linear.py   # FP8BlockScaleDynamicLinear nn.Module
 │   ├── svdquant.py                # SVDQuant decomposition (smoothing + low-rank SVD + residual)
+│   ├── svdquant_linear.py         # Backend-selecting SVDQuant factory
 │   ├── svdquant_fp8_linear.py     # SVDQuantFP8BlockScaleLinear nn.Module (low-rank + FP8 residual)
+│   ├── svdquant_nvfp4_linear.py   # SVDQuantNVFP4Linear nn.Module (fused NVFP4 residual + low-rank)
 │   ├── quantize/                   # FP4 quantize Python API
 │   │   ├── __init__.py             # fp4_quantize(), FP8 exports, backend dispatch
 │   │   └── fp8_blockscale.py       # FP8 1x128 / 128x128 quantize wrappers
@@ -70,6 +74,7 @@ tllm_linear_lite/
 │   │   ├── __init__.py             # IS_CUTLASS_DSL_AVAILABLE check
 │   │   ├── runner.py               # CuteDSLNVFP4Runner (simplified from TRT-LLM)
 │   │   ├── tuner.py                # SimpleTuner (minimal tactic profiler)
+│   │   ├── svdquant/               # Vendored fused SVDQuant+NVFP4 Cute DSL runtime
 │   │   └── kernels/                # Copied from TRT-LLM (no modifications)
 │   │       ├── __init__.py
 │   │       ├── dense_blockscaled_gemm_persistent.py  # Blackwell GEMM kernel (~2000 lines)
@@ -143,7 +148,7 @@ TLLM_LINEAR_LITE_BUILD_MODE=full TORCH_CUDA_ARCH_LIST="10.0a" pip install -e . -
 CUDA_HOME=/usr/local/cuda TORCH_CUDA_ARCH_LIST="9.0" uv pip install -e . --system --break-system-packages --no-build-isolation
 
 # Optional: install Cute DSL backend dependencies (Blackwell SM100/SM103 only)
-pip install nvidia-cutlass-dsl>=4.3.4 cuda-core apache-tvm-ffi==0.1.6
+pip install "nvidia-cutlass-dsl[cu13]>=4.5.2" cuda-core apache-tvm-ffi==0.1.6
 # Or: pip install -e ".[cutedsl]"
 ```
 
@@ -310,6 +315,37 @@ out = fp8_linear(x)
 `gemm_backend="auto"`, FP16 output falls back to cuBLASLt on SM89/SM90 because
 the specialized `sm89` and `deep_gemm` backends only support BF16 output.
 
+### SVDQuant Linear Backends
+
+Use the backend-selecting factory when you want one call site that can switch
+between the existing FP8 residual path and the fused NVFP4 path:
+
+```python
+from tllm_linear_lite.svdquant_linear import SVDQuantLinear, convert_to_svdquant
+
+# Existing behavior: FP8 block-scale residual GEMM.
+svd_fp8 = SVDQuantLinear.from_linear(
+    linear, rank=32, backend="fp8_blockscale", gemm_backend="auto",
+)
+
+# B200/SM100+ fused NVFP4 backend. act_scales are per-channel calibration
+# maxima; the module derives the static post-smoothing activation gscale.
+svd_nvfp4 = SVDQuantLinear.from_linear(
+    linear, rank=32, backend="nvfp4_fused", act_scales=act_scales,
+)
+
+convert_to_svdquant(model, rank=32, backend="fp8_blockscale")
+convert_to_svdquant(model, rank=32, backend="nvfp4_fused", act_scales=scales)
+```
+
+The `nvfp4_fused` backend is intentionally stricter than FP8: source weights
+must be CUDA bf16, `K % 16 == 0`, rank must be `32` or `64` (`0` uses the plain
+NVFP4 variant), and a static activation scale is required. Passing
+`act_scales` from calibration is the usual path; alternatively pass
+`activation_amax` for the already-smoothed activation or `gscale_x` directly.
+The backend caches one prepared Cute DSL state per observed `M` and clones the
+state-owned output by default, so normal PyTorch module use is safe.
+
 ### SVDQuant + FP8 BlockScale (SVDQuantFP8BlockScaleLinear)
 
 [SVDQuant](https://arxiv.org/abs/2411.05007) absorbs quantization-hard outliers
@@ -468,6 +504,8 @@ See comment blocks at top of each file for detailed diff from TRT-LLM originals.
 - [x] Shape- and dtype-aware FP8 auto dispatch -- avoids unsupported specialized backends and uses cuBLASLt for SM90 small-M fallback
 - [x] **SVDQuant + FP8 block-scale** -- `SVDQuantFP8BlockScaleLinear`: smoothing + rank-`r` low-rank SVD branch (bf16) absorbs outliers, FP8-quantized residual GEMM; `svdquant_decompose` functional core; pure Python, reuses existing FP8 ops; optional `act_scales` smoothing and `method="lowrank"` fast SVD
 - [x] **One-shot SVDQuant conversion** -- `convert_to_svdquant_fp8(model, rank, act_scales=?)` recursively swaps eligible `nn.Linear` (load plain ckpt → quantize in place); `collect_act_scales` / `act_scale_calibration` gather per-channel activation magnitudes for SmoothQuant smoothing
+- [x] **SVDQuant backend factory** -- `SVDQuantLinear.from_linear(..., backend=...)` and `convert_to_svdquant(..., backend=...)` select the existing FP8 path or the fused NVFP4 path without changing legacy APIs
+- [x] **SVDQuant + fused NVFP4 backend** -- `SVDQuantNVFP4Linear`: B200/SM100+ Cute DSL runtime, static activation scale, cached fixed-`M` state, safe output clone by default
 - [ ] Bias epilogue fusion for non-cuBLASLt backends (cutlass/cuda_core/cutedsl)
 - [ ] FP8 trtllm-gen backend for SM100/103
 
