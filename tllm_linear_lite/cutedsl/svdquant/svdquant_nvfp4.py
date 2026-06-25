@@ -318,6 +318,33 @@ def down_tile_for_shape(I, r, M=None, O=None):
     return m_tile, n_tile, r_pad, num_k_split
 
 
+def _epilogue_store_with_m_tail(simt_atom, tTR_r, tTR_g, tTR_c, out_shape, m_aligned):
+    """SIMT store of a per-thread epilogue fragment to gmem, masking the M-tail.
+
+    The grid M-tiles via ceil_div(M, MMA_M); for an M that is not a multiple of MMA_M the last
+    tile over-covers the output by (M % MMA_M) rows. An unpredicated SIMT store (CopyUniversalOp
+    has no out-of-bounds masking, unlike a TMA store) would then write past the end of the output
+    tensor -> CUDA_ERROR_ILLEGAL_ADDRESS. This masks each per-thread rest element by whether its
+    global output coordinate is in bounds.
+
+    m_aligned is a COMPILE-TIME bool (M % MMA_M == 0, baked via the per-M compile cache): when True
+    the store is the original unpredicated copy, so an M-aligned shape's epilogue stays
+    byte-identical with no predicate cost. tTR_c is an identity/coordinate tensor partitioned
+    identically to tTR_g. Mirrors the CUTLASS SM100 epilogue residue predicate
+    (cutlass/utils/gemm/sm100.py): predicate profile is (1, REST...), masked by the first vector
+    lane's global coordinate vs the output shape.
+    """
+    if cutlass.const_expr(m_aligned):
+        cute.copy(simt_atom, tTR_r, tTR_g)
+    else:
+        pred = cute.make_rmem_tensor((1, *tTR_c.shape[1:]), cutlass.Boolean)
+        for i0 in range(tTR_c.shape[1]):
+            for i1 in range(tTR_c.shape[2]):
+                for i2 in range(tTR_c.shape[3]):
+                    pred[(0, i0, i1, i2)] = cute.elem_less(tTR_c[(0, i0, i1, i2)], out_shape)
+        cute.copy(simt_atom, tTR_r, tTR_g, pred=pred)
+
+
 class ActivationQuantizer:
     """REAL on-device NVFP4 activation quantizer (tcgen05-free CuteDSL).
 
@@ -447,6 +474,7 @@ class DownProjection:
         self.num_acc_stage = 1
         self.n_tile = n_tile
         self.m_tile = m_tile
+        self._m_aligned = True               # set per-shape from the Python int M by the compile factory
         self.mma_tiler_mn = (m_tile, n_tile)
         # split-K: partition the long K-loop into num_k_split contiguous slices, run concurrently across
         # num_k_split CTAs per M/N tile (grid z = the D output's L dim), each integrating its slice into
@@ -689,7 +717,12 @@ class DownProjection:
 
         cute.copy(tiled_copy_t2r, tTR_tAcc, tTR_rAcc)
         tTR_rD.store(tTR_rAcc.load().to(self.d_dtype))
-        cute.copy(simt_atom, tTR_rD, tTR_gD)
+        # Coordinate tensor partitioned identically to tTR_gD -> per-element global (m, n, l) for the
+        # M-tail predicate (covers the split-K partials [M, r_pad, num_k_split] too; same epilogue).
+        cD = cute.make_identity_tensor(mD_mnl.shape)
+        cD = cute.local_tile(cD, cute.slice_(self.mma_tiler, (None, None, 0)), (None, None, None))
+        tTR_cD = thr_copy_t2r.partition_D(thr_mma.partition_C(cD))[(None, None, None, None, *mma_tile_coord_mnl)]
+        _epilogue_store_with_m_tail(simt_atom, tTR_rD, tTR_gD, tTR_cD, mD_mnl.shape, self._m_aligned)
 
         acc_full.release()
         cute.arch.barrier()
@@ -856,6 +889,7 @@ def _compiled_down(M, I, r_pad, n_tile=MMA_TILER_MN[1], m_tile=MMA_TILER_MN[0], 
         d_t, _ = cutlass_torch.cute_tensor_like(d_ref, LORA_DTYPE, True, 16)
         d_t.mark_compact_shape_dynamic(mode=1, stride_order=(2, 0, 1), divisibility=8)
         proj = DownProjection(num_ab_stage, n_tile, m_tile)
+        proj._m_aligned = (M % m_tile == 0)   # Python int M -> compile-time const_expr gate
         stream = cutlass_torch.default_stream()
         _DOWN_CACHE[key] = cute.compile(proj, x_t, l2_t, d_t, stream)
     return _DOWN_CACHE[key]
@@ -874,6 +908,7 @@ def _compiled_down_split(M, I, r_pad, n_tile, m_tile, num_k_split, num_ab_stage=
         d_t, _ = cutlass_torch.cute_tensor_like(d_ref, ACC_DTYPE, True, 16)
         d_t.mark_compact_shape_dynamic(mode=1, stride_order=(2, 0, 1), divisibility=8)
         proj = DownProjection(num_ab_stage, n_tile, m_tile, num_k_split)
+        proj._m_aligned = (M % m_tile == 0)   # Python int M -> compile-time const_expr gate
         stream = cutlass_torch.default_stream()
         _DOWN_CACHE[key] = cute.compile(proj, x_t, l2_t, d_t, stream)
     return _DOWN_CACHE[key]
@@ -1003,6 +1038,7 @@ class KernelB:
         self.num_ab_stage = num_ab_stage     # main NVFP4 pipeline depth (large K = I)
         self.num_lora_stage = 1              # lora K = r fits one tile
         self.num_acc_stage = 1
+        self._m_aligned = True               # set per-shape from the Python int M by the compile factory
 
     @cute.jit
     def __call__(
@@ -1439,7 +1475,12 @@ class KernelB:
             cute.copy(tiled_copy_t2r_lora, tTR_tLora, tTR_rLora)
             out_vec = out_vec + tTR_rLora.load()
         tTR_rC.store(out_vec.to(self.c_dtype))
-        cute.copy(simt_atom, tTR_rC, tTR_gC)
+        # Coordinate tensor partitioned identically to tTR_gC -> per-element global (m, n, l) for the
+        # M-tail predicate (gated so M-aligned shapes keep the original unpredicated store).
+        cC = cute.make_identity_tensor(mC_mnl.shape)
+        cC = cute.local_tile(cC, cute.slice_(self.mma_tiler, (None, None, 0)), (None, None, None))
+        tTR_cC = thr_copy_t2r.partition_D(thr_mma.partition_C(cC))[(None, None, None, None, *mma_tile_coord_mnl)]
+        _epilogue_store_with_m_tail(simt_atom, tTR_rC, tTR_gC, tTR_cC, mC_mnl.shape, self._m_aligned)
 
         acc_full.release()
         cute.arch.barrier()
@@ -1472,6 +1513,7 @@ class KernelB2CTA:
         self.num_ab_stage = num_ab_stage
         self.num_lora_stage = 1
         self.num_acc_stage = 1
+        self._m_aligned = True               # set per-shape from the Python int M by the compile factory
 
     @cute.jit
     def __call__(
@@ -1843,7 +1885,10 @@ class KernelB2CTA:
             cute.copy(tiled_copy_t2r_lora, tTR_tLora, tTR_rLora)
             out_vec = out_vec + tTR_rLora.load()
         tTR_rC.store(out_vec.to(self.c_dtype))
-        cute.copy(simt_atom, tTR_rC, tTR_gC)
+        cC = cute.make_identity_tensor(mC_mnl.shape)
+        cC = cute.local_tile(cC, cute.slice_(self.mma_tiler, (None, None, 0)), (None, None, None))
+        tTR_cC = thr_copy_t2r.partition_D(thr_mma.partition_C(cC))[(None, None, None, None, *mma_tile_coord_mnl)]
+        _epilogue_store_with_m_tail(simt_atom, tTR_rC, tTR_gC, tTR_cC, mC_mnl.shape, self._m_aligned)
         acc_full.release()
         cute.arch.barrier()
         tmem.free(acc_tmem_ptr)
@@ -1931,10 +1976,37 @@ def _compiled_kernel_b(M, I, O, r, enable_lora, num_ab_stage=3, use_2cta=False):
     stream = cutlass_torch.default_stream()
     cls = KernelB2CTA if use_2cta else KernelB
     kb = cls(r, enable_lora=enable_lora, num_ab_stage=num_ab_stage)
+    kb._m_aligned = (M % MMA_TILER_MN[0] == 0)   # Python int M -> compile-time const_expr gate (per-CTA 128 M-tile)
     compiled = cute.compile(kb, a_tensor, b_tensor, sfa_tensor, sfb_tensor,
                             d_tensor, l1_tensor, c_tensor, cutlass.Float32(1.0), stream)
     _COMPILE_CACHE[key] = compiled
     return compiled
+
+
+def _assert_supported_shape(I, O, r):
+    """Enforce the in-scope contract: any M (the M-tail is handled by the predicated epilogue), but
+    I and O must stay tile-aligned and r must be a validated rank. Reject the rest BEFORE any JIT or
+    launch so an unsupported shape fails with a clear error instead of silently mis-computing.
+
+      * I % NVFP4_TILE_K != 0 : the main NVFP4 K-loop is not K-tail predicated -> an unaligned I
+        would silently drop the last K-tile (wrong result).
+      * O % MMA_TILER_MN[1] != 0 : an O-tail needs source-operand (B/SFB/L1) padding, which is out of
+        scope; only the M-tail is covered.
+      * r not in (32, 64) : the validated low-rank depths (the lora MMA assumes r <= 64, single-tile;
+        r=0 disables the low-rank branch upstream).
+    """
+    if I % NVFP4_TILE_K != 0:
+        raise ValueError(
+            f"svdquant-nvfp4: I (contraction) must be a multiple of {NVFP4_TILE_K}, got I={I}; "
+            f"the NVFP4 main K-loop has no K-tail predication (only the M-tail is handled).")
+    if O % MMA_TILER_MN[1] != 0:
+        raise ValueError(
+            f"svdquant-nvfp4: O (output) must be a multiple of {MMA_TILER_MN[1]}, got O={O}; "
+            f"an O-tail needs operand padding (out of scope) -- only the M-tail is handled.")
+    if r not in (32, 64):
+        raise ValueError(
+            f"svdquant-nvfp4: rank r must be one of (32, 64), got r={r} "
+            f"(r=0 disables the low-rank branch upstream).")
 
 
 def run_kernel_b(Xq, sf_x_bytes, D, Rq, sf_w_bytes, L1, gscale_x, gscale_w, r,
@@ -1945,6 +2017,7 @@ def run_kernel_b(Xq, sf_x_bytes, D, Rq, sf_w_bytes, L1, gscale_x, gscale_w, r,
     M = Xq.shape[0]
     I = Xq.shape[1] * 2
     O = Rq.shape[0]
+    _assert_supported_shape(I, O, r)
     use_2cta = _resolve_use_2cta(M, I, O, use_2cta)
     # _make_sf_mma_tensor stages the scales on a CPU tensor and copies them in; the front-end emits sf_x
     # on CUDA, so bring both scale-byte buffers to host explicitly (an unambiguous host->host copy) rather
@@ -2076,6 +2149,7 @@ def prepare_svdquant_state(M, Rq, sf_w_bytes, L1, L2, gscale_x, gscale_w, r,
     production selectors exactly -- this changes no device behavior."""
     I = Rq.shape[1] * 2
     O = Rq.shape[0]
+    _assert_supported_shape(I, O, r)
     sf_k = I // SF_VEC
     if num_ab_stage is None:
         num_ab_stage = num_ab_stage_for_shape(I, O, M, r)
