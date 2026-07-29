@@ -347,9 +347,9 @@ setup(
     python_requires=">=3.10",
     extras_require={
         "cutedsl": [
-            "nvidia-cutlass-dsl[cu13]>=4.5.2",
+            "nvidia-cutlass-dsl[cu13]>=4.6.1",
             "cuda-core",
-            "apache-tvm-ffi==0.1.6",
+            "apache-tvm-ffi==0.1.12",
         ],
     },
 )

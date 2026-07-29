@@ -19,7 +19,7 @@ Dispatches FP4 GEMM to the best available backend based on problem shape:
   - cutlass:   Best performance, CUTLASS 3.x templates. Requires K%32==0, N%32==0, SWIZZLED scales.
   - cuda_core: Small M (M <= 16), optimized for decode phase. Requires LINEAR scale_a.
   - cublaslt:  All shapes fallback, uses cuBLASLt BlockScaleGemm API. Requires SWIZZLED scales.
-  - cutedsl:   Cute DSL JIT kernels, Blackwell SM100/SM103 only, bfloat16 output.
+  - cutedsl:   CuTe DSL kernels on Blackwell, bfloat16 output.
 
 Usage:
     from tllm_linear_lite.nvfp4_gemm import nvfp4_gemm
@@ -33,6 +33,7 @@ Usage:
     )
 """
 
+from functools import lru_cache
 import torch
 from typing import Optional
 
@@ -46,9 +47,9 @@ _CUDA_CORE_MAX_M = 16
 # Available backends (order = preference for "auto" mode)
 _BACKENDS = ["cutedsl", "cutlass", "cublaslt", "cuda_core"]
 
-# Lazy-initialized cutedsl runner + tuner (created on first use)
-_cutedsl_runner = None
-_cutedsl_tuner = None
+# Lazy-initialized CuTe DSL runtimes, isolated by CUDA device and architecture.
+_cutedsl_runners: dict[tuple[int, int], object] = {}
+_cutedsl_tuners: dict[tuple[int, int], object] = {}
 
 
 def nvfp4_gemm(
@@ -80,7 +81,9 @@ def nvfp4_gemm(
         backend:      Backend selection:
                       - "auto": auto-select (cutedsl if available on Blackwell, cuda_core for M<=16,
                         cutlass for K%32==0 & N%32==0, else cublaslt)
-                      - "cutedsl": force Cute DSL (SM100/103, bf16 only, K%32==0)
+                      - "cutedsl": force the CuTe DSL implementation
+                        (SM100/103/120/121,
+                        bf16 only, K%32==0)
                       - "cutlass": force CUTLASS (requires K%32==0, N%32==0)
                       - "cublaslt": force cuBLASLt
                       - "cuda_core": force CUDA core (M must be <= 16)
@@ -105,20 +108,23 @@ def nvfp4_gemm(
     M = act_fp4.shape[0]
     N = weight_fp4.shape[0]
     K = act_fp4.shape[1] * 2
+    sm_version = _get_sm_version() if IS_CUTLASS_DSL_AVAILABLE else None
 
     # Check cutedsl eligibility
     _cutedsl_eligible = (
         IS_CUTLASS_DSL_AVAILABLE
         and K % 32 == 0
         and out_scalar_type == torch.bfloat16
-        and _is_blackwell_sm()
+        and sm_version in (100, 103, 120, 121)
     )
 
     # Backend selection
     if backend == "auto":
         if M <= _CUDA_CORE_MAX_M and N % 2 == 0 and K % 16 == 0:
             backend = "cuda_core"
-        elif _cutedsl_eligible:
+        # Preserve the pre-existing SM120 auto policy until that architecture
+        # has its own full-shape no-regression matrix.
+        elif _cutedsl_eligible and sm_version != 120:
             backend = "cutedsl"
         elif K % 32 == 0 and N % 32 == 0:
             backend = "cutlass"
@@ -129,9 +135,25 @@ def nvfp4_gemm(
         if not IS_CUTLASS_DSL_AVAILABLE:
             raise ValueError(
                 "cutedsl backend requires nvidia-cutlass-dsl. "
-                "Install with: pip install nvidia-cutlass-dsl>=4.3.4 cuda-core apache-tvm-ffi==0.1.6"
+                "Install with: pip install 'nvidia-cutlass-dsl[cu13]>=4.6.1' "
+                "cuda-core apache-tvm-ffi==0.1.12"
             )
-        out = _run_cutedsl(act_fp4, weight_fp4, act_sf, weight_sf, alpha, M, N, K)
+        if not _cutedsl_eligible:
+            raise ValueError(
+                "cutedsl backend requires SM100/103/120/121, bfloat16 output, "
+                f"and K%32==0; got SM{sm_version}, output={output_dtype}, K={K}"
+            )
+        out = _run_cutedsl(
+            act_fp4,
+            weight_fp4,
+            act_sf,
+            weight_sf,
+            alpha,
+            M,
+            N,
+            K,
+            sm_version,
+        )
         if bias is not None:
             out = out + bias  # post-GEMM bias (no epilogue fusion for cutedsl yet)
         return out
@@ -180,14 +202,19 @@ def nvfp4_gemm(
 
 
 # ============================================================================
-# Cute DSL helpers
+# CuTe DSL helpers
 # ============================================================================
 
-def _is_blackwell_sm() -> bool:
-    """Check if current GPU is Blackwell (SM 100 or 103)."""
-    props = torch.cuda.get_device_properties(torch.cuda.current_device())
-    sm = props.major * 10 + props.minor
-    return sm in (100, 103)
+def _get_sm_version() -> int:
+    """Return CUDA compute capability as ``major * 10 + minor``."""
+    return _get_device_sm_version(torch.cuda.current_device())
+
+
+@lru_cache(maxsize=None)
+def _get_device_sm_version(device: int) -> int:
+    """Cache immutable device capability outside the hot dispatch path."""
+    props = torch.cuda.get_device_properties(device)
+    return props.major * 10 + props.minor
 
 
 def _run_cutedsl(
@@ -197,23 +224,48 @@ def _run_cutedsl(
     weight_sf: torch.Tensor,
     alpha: torch.Tensor,
     M: int, N: int, K: int,
+    sm_version: int | None = None,
 ) -> torch.Tensor:
-    """Run NVFP4 GEMM via Cute DSL with simple auto-tuning."""
-    global _cutedsl_runner, _cutedsl_tuner
+    """Run NVFP4 GEMM via CuTe DSL."""
+    if sm_version is None:
+        sm_version = _get_sm_version()
+    runtime_key = (torch.cuda.current_device(), sm_version)
+    runner = _cutedsl_runners.get(runtime_key)
+    tuner = _cutedsl_tuners.get(runtime_key)
 
-    if _cutedsl_runner is None:
-        from tllm_linear_lite.cutedsl.runner import CuteDSLNVFP4Runner
+    if runner is None or tuner is None:
         from tllm_linear_lite.cutedsl.tuner import SimpleTuner
-        _cutedsl_runner = CuteDSLNVFP4Runner(output_dtype=torch.bfloat16)
-        _cutedsl_tuner = SimpleTuner(warmup=3, repeat=5)
+
+        if sm_version in (120, 121):
+            from tllm_linear_lite.cutedsl.sm121_runner import Sm121NVFP4Runner
+
+            runner = Sm121NVFP4Runner(output_dtype=torch.bfloat16)
+        else:
+            from tllm_linear_lite.cutedsl.runner import CuteDSLNVFP4Runner
+
+            runner = CuteDSLNVFP4Runner(output_dtype=torch.bfloat16)
+        tuner = SimpleTuner(warmup=3, repeat=5)
+        _cutedsl_runners[runtime_key] = runner
+        _cutedsl_tuners[runtime_key] = tuner
+
+    if sm_version == 121:
+        return runner.run(
+            act_fp4,
+            weight_fp4,
+            act_sf,
+            weight_sf,
+            alpha,
+        )
 
     # Get valid tactics for this shape
-    tactics = _cutedsl_runner.get_valid_tactics(M, N, K)
+    tactics = runner.get_valid_tactics(M, N, K)
+    if not tactics:
+        raise ValueError(f"No valid CuTe DSL tactic for shape {(M, N, K)}")
 
     # Auto-tune: pick the best tactic for this shape
     def run_fn(tactic):
-        return _cutedsl_runner.run(act_fp4, weight_fp4, act_sf, weight_sf, alpha, tactic)
+        return runner.run(act_fp4, weight_fp4, act_sf, weight_sf, alpha, tactic)
 
-    best_tactic = _cutedsl_tuner.choose_best((M, N, K), tactics, run_fn)
+    best_tactic = tuner.choose_best((M, N, K), tactics, run_fn)
 
-    return _cutedsl_runner.run(act_fp4, weight_fp4, act_sf, weight_sf, alpha, best_tactic)
+    return runner.run(act_fp4, weight_fp4, act_sf, weight_sf, alpha, best_tactic)
