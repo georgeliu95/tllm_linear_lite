@@ -35,7 +35,7 @@ Usage:
 
 from functools import lru_cache
 import torch
-from typing import Optional
+from typing import Final, Optional
 
 import tllm_linear_lite  # noqa: F401 - loads _C.so, registers ops
 from tllm_linear_lite.cutedsl import IS_CUTLASS_DSL_AVAILABLE
@@ -43,6 +43,10 @@ from tllm_linear_lite.cutedsl import IS_CUTLASS_DSL_AVAILABLE
 
 # Maximum M for cuda_core backend
 _CUDA_CORE_MAX_M = 16
+
+# CuTe DSL is forceable on SM120, but automatic dispatch stays disabled until
+# that architecture has its own full-shape no-regression matrix.
+_CUTEDSL_AUTO_SMS: Final[frozenset[int]] = frozenset({100, 103, 121})
 
 # Available backends (order = preference for "auto" mode)
 _BACKENDS = ["cutedsl", "cutlass", "cublaslt", "cuda_core"]
@@ -122,9 +126,7 @@ def nvfp4_gemm(
     if backend == "auto":
         if M <= _CUDA_CORE_MAX_M and N % 2 == 0 and K % 16 == 0:
             backend = "cuda_core"
-        # Preserve the pre-existing SM120 auto policy until that architecture
-        # has its own full-shape no-regression matrix.
-        elif _cutedsl_eligible and sm_version != 120:
+        elif _cutedsl_eligible and _is_blackwell_sm(sm_version):
             backend = "cutedsl"
         elif K % 32 == 0 and N % 32 == 0:
             backend = "cutlass"
@@ -215,6 +217,12 @@ def _get_device_sm_version(device: int) -> int:
     """Cache immutable device capability outside the hot dispatch path."""
     props = torch.cuda.get_device_properties(device)
     return props.major * 10 + props.minor
+
+
+def _is_blackwell_sm(sm_version: int | None = None) -> bool:
+    """Return whether an SM target is enabled for automatic CuTe DSL dispatch."""
+    resolved_sm = _get_sm_version() if sm_version is None else sm_version
+    return resolved_sm in _CUTEDSL_AUTO_SMS
 
 
 def _run_cutedsl(

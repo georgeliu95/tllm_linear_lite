@@ -99,6 +99,26 @@ def test_sm121_config_has_no_native_backend_routing_policy() -> None:
     assert not hasattr(_CONFIG, "SM121_CROSS_ATTENTION_TACTIC")
 
 
+@pytest.mark.parametrize(
+    ("sm_version", "expected"),
+    [
+        (90, False),
+        (100, True),
+        (103, True),
+        (120, False),
+        (121, True),
+    ],
+)
+def test_cutedsl_auto_sm_policy(
+    monkeypatch: pytest.MonkeyPatch,
+    sm_version: int,
+    expected: bool,
+) -> None:
+    module, _, _ = _load_nvfp4_gemm_module(monkeypatch)
+
+    assert module._is_blackwell_sm(sm_version) is expected
+
+
 def test_sm121_production_tactic_is_single_k128_cooperative_kernel() -> None:
     tactic = _CONFIG.SM121_NVFP4_TACTIC
 
