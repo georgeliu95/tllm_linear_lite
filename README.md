@@ -1,6 +1,6 @@
 # tllm_linear_lite
 
-Standalone modules for NVFP4 and FP8 block-scale Linear pipelines, extracted from [TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM) with **no TensorRT-LLM dependency**. Includes FP4 quantization, NVFP4 GEMM (Cute DSL + CUTLASS + cuBLASLt + CUDA core), FP8 block-scale quantization/GEMM, and single-kernel CUDA amax/global_scale prologue.
+Standalone CUDA operators for quantized Linear and fused elementwise pipelines, extracted from [TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM) with **no TensorRT-LLM dependency**. Includes FP4 quantization, NVFP4 GEMM (Cute DSL + CUTLASS + cuBLASLt + CUDA core), FP8 block-scale quantization/GEMM, single-kernel CUDA amax/global_scale prologue, and fused Wan Q/K rotary embedding.
 
 ## Provided Ops
 
@@ -26,6 +26,12 @@ Standalone modules for NVFP4 and FP8 block-scale Linear pipelines, extracted fro
 | `torch.ops.tllm_linear_lite.deep_gemm_fp8_blockscale_gemm` | `(a, b, scale_a, scale_b, out_dtype?) -> Tensor` | SM90 Hopper deep_gemm FP8 BlockScale GEMM, BF16 output |
 | `torch.ops.tllm_linear_lite.trtllm_gen_fp8_blockscale_gemm` | `(act_fp8, weight_fp8, act_sf, weight_sf, out_dtype?) -> Tensor` | Blackwell SM100/SM103 trtllm-gen FP8 BlockScale GEMM, BF16 output. **Opt-in build** (`TLLM_LINEAR_LITE_ENABLE_TRTLLM_GEN=1`); once built, `auto` selects it on SM100/103 for BF16 (validated on B200). Activation scale layout is `[ceil(K/128), M]`. (SM120 cubins are embedded but SM120 GeForce is **not** supported.) |
 
+### Elementwise (independent CUDA extension)
+
+| Op | Signature | Description |
+|----|-----------|-------------|
+| `torch.ops.tllm_linear_lite.wan_qk_rope` | `(query, key, cos_sin_cache) -> (Tensor, Tensor)` | One-kernel Wan interleaved RoPE for contiguous BF16/FP16 Q/K `[B,S,H,128]`; Q/K/cache must be 16-byte aligned for 128-bit loads and stores |
+
 ### Python API
 
 | Function | Module | Description |
@@ -50,6 +56,7 @@ Standalone modules for NVFP4 and FP8 block-scale Linear pipelines, extracted fro
 | `SVDQuantNVFP4Linear` | `tllm_linear_lite.svdquant_nvfp4_linear` | SVDQuant + fused NVFP4 Cute DSL `nn.Linear` backend (B200/SM100+, bf16, static activation scale) |
 | `convert_to_svdquant_fp8(...)` | `tllm_linear_lite.svdquant_fp8_linear` | One-shot: recursively replace eligible `nn.Linear` in a model with SVDQuant+FP8 (load plain ckpt → quantize in place) |
 | `collect_act_scales(...)` / `act_scale_calibration(...)` | `tllm_linear_lite.svdquant_fp8_linear` | Optional calibration: gather per-input-channel activation magnitudes for SmoothQuant smoothing |
+| `apply_wan_qk_rotary_embedding(...)` | `tllm_linear_lite.wan_qk_rope` | Validates the batch-one Wan path and frequency layout, prepares/caches the FP32 cosine/sine cache, and invokes the fused Q/K CUDA op |
 
 ## Project Structure
 
@@ -69,6 +76,7 @@ tllm_linear_lite/
 │   ├── svdquant_linear.py         # Backend-selecting SVDQuant factory
 │   ├── svdquant_fp8_linear.py     # SVDQuantFP8BlockScaleLinear nn.Module (low-rank + FP8 residual)
 │   ├── svdquant_nvfp4_linear.py   # SVDQuantNVFP4Linear nn.Module (fused NVFP4 residual + low-rank)
+│   ├── wan_qk_rope.py             # Wan cache/layout API over the fused elementwise op
 │   ├── quantize/                   # FP4 quantize Python API
 │   │   ├── __init__.py             # fp4_quantize(), FP8 exports, backend dispatch
 │   │   └── fp8_blockscale.py       # FP8 1x128 / 128x128 quantize wrappers
@@ -91,6 +99,8 @@ tllm_linear_lite/
 │       ├── __init__.py
 │       ├── cuda_amax.py            # CUDA single-kernel amax/prologue (last-block reduction)
 │       └── triton_amax.py          # Triton-based amax kernel (autotuned, legacy)
+├── elementwise/
+│   └── wan_qk_rope_op.cu          # Vectorized fused Wan Q/K rotary embedding
 ├── quantize/                       # FP4 quantization CUDA sources
 │   ├── tllm_compat.cuh             # Standalone compat header (replaces TRT-LLM common/)
 │   ├── quantization.{h,cuh,cu}     # FP4 quantization kernels
@@ -165,6 +175,10 @@ TLLM_LINEAR_LITE_BUILD_MODE=full TORCH_CUDA_ARCH_LIST="12.0a" pip install -e . -
 # Full Blackwell NVFP4 + FP8 build on DGX Spark/GB10 SM121.
 TLLM_LINEAR_LITE_BUILD_MODE=full TORCH_CUDA_ARCH_LIST="12.1a" pip install -e . --no-build-isolation
 
+# Rebuild only fused elementwise kernels while iterating on SM120.
+TLLM_LINEAR_LITE_BUILD_MODE=elementwise_only TORCH_CUDA_ARCH_LIST="12.0a" \
+    python setup.py build_ext --inplace
+
 # Or with uv
 CUDA_HOME=/usr/local/cuda TORCH_CUDA_ARCH_LIST="9.0" uv pip install -e . --system --break-system-packages --no-build-isolation
 
@@ -180,11 +194,35 @@ pip install "nvidia-cutlass-dsl[cu13]>=4.6.1" cuda-core apache-tvm-ffi==0.1.12
 > If it is explicitly overridden, set it to `sm_121a` for the warp-level
 > NVFP4 MMA kernel.
 
-`TLLM_LINEAR_LITE_BUILD_MODE` accepts `auto` (default), `fp8_only`, and `full`. In `auto`,
+`TLLM_LINEAR_LITE_BUILD_MODE` accepts `auto` (default), `fp8_only`, `full`, and
+`elementwise_only`. In `auto`,
 CUDA 12.x builds only the FP8 blockscale extension sources, while CUDA 13.1+ enables the
-full NVFP4/FP4 source set.
+full NVFP4/FP4 source set. The elementwise operators always build as the separate
+`tllm_linear_lite._elementwise_C` extension. Use `elementwise_only` to rebuild and
+iterate fused elementwise kernels without recompiling CUTLASS/cuBLASLt GEMM sources.
 
 ## Usage
+
+### Fused Wan Q/K rotary embedding
+
+```python
+from tllm_linear_lite.wan_qk_rope import apply_wan_qk_rotary_embedding
+
+# query/key: contiguous, 16-byte-aligned [1, sequence, heads, 128], BF16 or FP16
+# freqs_cos/freqs_sin: Wan broadcast layout [1, sequence, 1, 128]
+query, key = apply_wan_qk_rotary_embedding(
+    query,
+    key,
+    freqs_cos,
+    freqs_sin,
+)
+```
+
+The Python API owns the prepared-cache lifecycle. Framework integrations such
+as xDiT only select the optimized recipe and call this API; they do not depend
+on the CUDA implementation or cache layout. The low-level `torch.ops` kernel
+accepts any batch size; the Wan pipeline wrapper currently enforces batch size
+one to match its validated production call site.
 
 ### FP4 Quantization
 
@@ -484,6 +522,8 @@ python tests/test_quantize.py                        # quantize correctness + pe
 python tests/test_quantize.py --scale-rule mse       # adaptive 4/6 standalone benchmark
 python -m unittest tests.test_sm120_quantize_contract # CPU-only SM120 source contracts
 compute-sanitizer --tool memcheck python tests/test_quantize.py --tma-linear-tail-check
+python -m unittest tests.test_wan_qk_rope            # fused Wan RoPE source + CUDA correctness
+python benchmark/wan_qk_rope_benchmark.py --sequence-length 75600 --heads 40 --warmup 5 --iterations 20
 python tests/test_nvfp4_gemm.py                      # GEMM multi-backend correctness
 python -m pytest -q tests/test_sm121_nvfp4_gemm.py tests/test_sm121_runner_segments.py tests/test_sm121_version_lock.py
 python tests/benchmark_sm121_nvfp4_matrix.py --help # SM121 matrix; optional vLLM comparator
@@ -557,6 +597,7 @@ See comment blocks at top of each file for detailed diff from TRT-LLM originals.
 - [x] `calculate_nvfp4_global_scale` -- Per-token global scale (CUDA kernel)
 - [x] `cuda_prologue` -- Single-kernel fused amax + global_scale (CUDA last-block reduction, ~12 us on B200, replaces triton_amax as default)
 - [x] `triton_amax` -- Global amax reduction (Triton kernel, legacy)
+- [x] `wan_qk_rope` -- Vectorized fused Wan Q/K rotary embedding in an independently buildable elementwise extension
 - [x] `cublaslt_fp4_gemm` -- cuBLASLt NVFP4 GEMM (all shapes)
 - [x] `cuda_core_nvfp4_gemm` -- CUDA core NVFP4 GEMM (M<=16, decode)
 - [x] `nvfp4_gemm` -- Unified Python dispatch layer

@@ -23,6 +23,8 @@ Build modes:
     TLLM_LINEAR_LITE_BUILD_MODE=auto      # default: full when CUDA>=13.1, else FP8-only
     TLLM_LINEAR_LITE_BUILD_MODE=full      # NVFP4 + FP8 blockscale
     TLLM_LINEAR_LITE_BUILD_MODE=fp8_only  # FP8 blockscale only, useful on Hopper/CUDA 12.x
+    TLLM_LINEAR_LITE_BUILD_MODE=elementwise_only
+                                           # fused elementwise extension only
 
 After building, use the ops as:
     import tllm_linear_lite
@@ -45,6 +47,18 @@ from torch.utils.cpp_extension import BuildExtension, CUDAExtension, CUDA_HOME
 ROOT_DIR = Path(__file__).parent.resolve()
 QUANTIZE_DIR = ROOT_DIR / "quantize"
 GEMM_DIR = ROOT_DIR / "gemm"
+ELEMENTWISE_DIR = ROOT_DIR / "elementwise"
+
+BUILD_MODE = os.environ.get(
+    "TLLM_LINEAR_LITE_BUILD_MODE",
+    "auto",
+).strip().lower()
+if BUILD_MODE not in {"auto", "full", "fp8_only", "elementwise_only"}:
+    raise ValueError(
+        "TLLM_LINEAR_LITE_BUILD_MODE must be one of: "
+        "auto, full, fp8_only, elementwise_only"
+    )
+
 
 def _parse_cuda_version() -> tuple[int, int] | None:
     """Return CUDA toolkit major/minor from CUDA_HOME files when available."""
@@ -96,17 +110,12 @@ def _parse_cuda_version() -> tuple[int, int] | None:
 
 def _enable_fp4_sources() -> bool:
     """Select whether to build CUDA-13.1/Blackwell-only NVFP4 sources."""
-    mode = os.environ.get("TLLM_LINEAR_LITE_BUILD_MODE", "auto").strip().lower()
-    if mode not in {"auto", "full", "fp8_only"}:
-        raise ValueError(
-            "TLLM_LINEAR_LITE_BUILD_MODE must be one of: auto, full, fp8_only"
-        )
-    if mode == "fp8_only":
+    if BUILD_MODE in {"fp8_only", "elementwise_only"}:
         return False
 
     cuda_version = _parse_cuda_version()
     cuda_supports_fp4 = cuda_version is not None and cuda_version >= (13, 1)
-    if mode == "full":
+    if BUILD_MODE == "full":
         if not cuda_supports_fp4:
             raise RuntimeError(
                 "TLLM_LINEAR_LITE_BUILD_MODE=full requires CUDA Toolkit >= 13.1 "
@@ -127,6 +136,11 @@ fp8_sources = [
     # FP8 blockscale arch-specific kernels (P2 / P3)
     str(GEMM_DIR / "sm89_fp8_blockscale_gemm_op.cu"),         # P2: Ada CUTLASS
     str(GEMM_DIR / "deep_gemm_fp8_blockscale_gemm_op.cu"),    # P3: Hopper deep_gemm JIT
+]
+
+elementwise_sources = [
+    # Model-independent fused elementwise ops.
+    str(ELEMENTWISE_DIR / "wan_qk_rope_op.cu"),
 ]
 
 fp4_sources = [
@@ -150,7 +164,10 @@ enable_fp4 = _enable_fp4_sources()
 # Host-C++ TrtllmGenGemmRunner + generated export interface + INCBIN-embedded
 # cubins. Build-gated via TLLM_LINEAR_LITE_ENABLE_TRTLLM_GEN so non-Blackwell /
 # CUDA 12.x installs build unchanged and need no zstd tooling.
-enable_trtllm_gen = os.environ.get("TLLM_LINEAR_LITE_ENABLE_TRTLLM_GEN", "0").strip() == "1"
+enable_trtllm_gen = (
+    BUILD_MODE != "elementwise_only"
+    and os.environ.get("TLLM_LINEAR_LITE_ENABLE_TRTLLM_GEN", "0").strip() == "1"
+)
 trtllm_gen_sources: list[str] = []
 trtllm_gen_include_dirs: list[str] = []
 trtllm_gen_cxx_flags: list[str] = []
@@ -185,7 +202,11 @@ if enable_trtllm_gen:
         f"-Wa,-I{_extract_dir}",
     ]
 
-sources = fp8_sources + (fp4_sources if enable_fp4 else []) + trtllm_gen_sources
+sources = (
+    fp8_sources
+    + (fp4_sources if enable_fp4 else [])
+    + trtllm_gen_sources
+)
 
 # ---------------------------------------------------------------------------
 # CUTLASS FP4 GEMM headers
@@ -257,6 +278,7 @@ if "TORCH_CUDA_ARCH_LIST" not in os.environ:
 # relative to it, and the vendored deep_gemm/ and ada_blockwise/ headers all
 # live under GEMM_DIR.
 include_dirs = [
+    str(ELEMENTWISE_DIR),
     str(QUANTIZE_DIR),
     str(GEMM_DIR),
     str(CUTLASS_FP4_DIR),
@@ -286,19 +308,33 @@ libraries = ["cublasLt", "nvrtc", "cuda"]
 # ---------------------------------------------------------------------------
 # Extension
 # ---------------------------------------------------------------------------
-ext_modules = [
+ext_modules = []
+if BUILD_MODE != "elementwise_only":
+    ext_modules.append(
+        CUDAExtension(
+            name="tllm_linear_lite._C",
+            sources=sources,
+            include_dirs=include_dirs,
+            library_dirs=library_dirs,
+            libraries=libraries,
+            extra_compile_args={
+                "cxx": cxx_flags,
+                "nvcc": nvcc_flags,
+            },
+        )
+    )
+
+ext_modules.append(
     CUDAExtension(
-        name="tllm_linear_lite._C",
-        sources=sources,
-        include_dirs=include_dirs,
-        library_dirs=library_dirs,
-        libraries=libraries,
+        name="tllm_linear_lite._elementwise_C",
+        sources=elementwise_sources,
+        include_dirs=[str(ELEMENTWISE_DIR)],
         extra_compile_args={
             "cxx": cxx_flags,
             "nvcc": nvcc_flags,
         },
-    ),
-]
+    )
+)
 
 # ---------------------------------------------------------------------------
 # Wheel packaging: ship the vendored trtllm-gen payload inside the package
