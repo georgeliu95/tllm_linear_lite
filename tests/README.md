@@ -9,6 +9,11 @@ tests/
 ├── test_prologue.py        # Prologue (amax → global_scale): correctness + benchmark + tuning
 ├── test_quantize.py        # FP4 quantize: correctness + performance + adaptive 4/6
 ├── test_nvfp4_gemm.py      # NVFP4 GEMM: multi-backend correctness (vs nn.Linear)
+├── test_sm121_nvfp4_gemm.py      # SM121 dispatch/config unit tests
+├── test_sm121_runner_segments.py # SM121 scheduler/runner unit tests
+├── test_sm121_version_lock.py    # SM121 benchmark evidence-lock unit tests
+├── benchmark_sm121_nvfp4_matrix.py # 55-shape CUDA-event matrix
+├── profile_sm121_nvfp4_matrix_nsys.py # NVTX/Nsys matrix driver
 ├── test_nvfp4_linear.py    # NVFP4DynamicLinear: end-to-end correctness
 ├── test_fp8_blockscale_quantize.py  # FP8 1x128 / 128x128 quantize correctness
 ├── test_fp8_blockscale_gemm.py      # FP8 block-scale GEMM + auto dispatch policy
@@ -21,6 +26,8 @@ tests/
 - Blackwell GPU (SM100+) for the full NVFP4 path
 - SM89+ GPU for FP8 block-scale quantize/GEMM tests; SM-specific backends are gated
 - `tllm_linear_lite` installed (`pip install -e .`)
+- Optional: `nvidia-cutlass-dsl[cu13]>=4.6.1`, `cuda-core`, and
+  `apache-tvm-ffi==0.1.12` for CuTe DSL; `nvtx==0.2.15` for the Nsys driver
 - Optional: `fouroversix` (for cross-validation, see `test_fouroversix/README.md`)
 - Optional: `tensorrt_llm` (for `--compare-trtllm`)
 
@@ -249,6 +256,48 @@ Per-shape, per-backend results with cosine similarity and mean/max absolute erro
 ```
 
 Followed by a summary table (pandas DataFrame) of all results.
+
+---
+
+## SM121 CuTe DSL NVFP4 matrix
+
+The pure unit suites cover tactic selection, scheduler features, runner launch
+contracts, and immutable runtime-evidence locks:
+
+```bash
+python -m pytest -q \
+  tests/test_sm121_nvfp4_gemm.py \
+  tests/test_sm121_runner_segments.py \
+  tests/test_sm121_version_lock.py
+```
+
+On SM120/121, the CUDA-event driver benchmarks the 55 Wan2.2 production shapes.
+It requires an output directory; add `--include-vllm` and an immutable
+`--version-lock` to include the fourth comparator:
+
+```bash
+python tests/benchmark_sm121_nvfp4_matrix.py \
+  --output-dir artifacts/sm121-event-matrix
+```
+
+For raw GPU-kernel durations, the NVTX/Nsys driver prepares JIT and libraries
+outside the capture, then defaults to one warmup and three measured launches
+per shape/backend. Its default four-backend set includes vLLM CUTLASS; use a
+runtime-evidence lock for reproducible comparisons:
+
+```bash
+nsys profile --trace=cuda,nvtx --sample=none \
+  --capture-range=cudaProfilerApi \
+  --capture-range-end=stop --force-overwrite=true \
+  --output=artifacts/sm121-nsys/matrix \
+  python tests/profile_sm121_nvfp4_matrix_nsys.py \
+  --output-dir artifacts/sm121-nsys/metrics
+```
+
+Interpret both outputs per `(M,N,K)` row. Do not average unrelated shapes; cool
+the GPU and repeat near-1x rows before treating them as regressions. Generated
+outputs belong under ignored `artifacts/`, `logs/`, or `validation_logs/`
+directories and must not be committed.
 
 ---
 
