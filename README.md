@@ -30,10 +30,10 @@ Standalone modules for NVFP4 and FP8 block-scale Linear pipelines, extracted fro
 
 | Function | Module | Description |
 |----------|--------|-------------|
-| `nvfp4_gemm(...)` | `tllm_linear_lite.nvfp4_gemm` | Unified dispatch: `cuda_core` if M<=16 and N%2==0 and K%16==0; else `cutedsl` (Blackwell SM100/103 + bf16 + K%32==0 + cutlass-dsl); else `cutlass` if K%32==0 and N%32==0; else `cublaslt` |
+| `nvfp4_gemm(...)` | `tllm_linear_lite.nvfp4_gemm` | Unified dispatch: `cuda_core` if M<=16 and N%2==0 and K%16==0; else `cutedsl` (Blackwell SM100/103/121 + bf16 + K%32==0 + cutlass-dsl; SM120 is force-only pending its own matrix); else `cutlass` if K%32==0 and N%32==0; else `cublaslt` |
 | `fp4_quantize(...)` | `tllm_linear_lite.quantize` | Unified quantize wrapper (`backend="tllm"` or optional `backend="fouroversix"`) |
 | `calculate_nvfp4_global_scale(...)` | `tllm_linear_lite.quantize` | Per-token / global NVFP4 scale (Python wrapper over C++ op) |
-| `CuteDSLNVFP4Runner` | `tllm_linear_lite.cutedsl.runner` | Cute DSL JIT runner with SimpleTuner (SM100/103 only, bf16) |
+| `CuteDSLNVFP4Runner` / `Sm121NVFP4Runner` | `tllm_linear_lite.cutedsl` | CuTe DSL JIT runners for datacenter Blackwell and SM120/121 respectively (bf16 output) |
 | `cuda_prologue(...)` | `tllm_linear_lite.amax` | Single-kernel fused amax + global_scale (recommended for all M) |
 | `cuda_amax(...)` | `tllm_linear_lite.amax` | Single-kernel global amax (raw, without scale computation) |
 | `triton_amax(...)` | `tllm_linear_lite.amax` | Global absolute maximum with autotuning (legacy, slower than cuda_prologue) |
@@ -147,8 +147,8 @@ TLLM_LINEAR_LITE_BUILD_MODE=full TORCH_CUDA_ARCH_LIST="10.0a" pip install -e . -
 # Or with uv
 CUDA_HOME=/usr/local/cuda TORCH_CUDA_ARCH_LIST="9.0" uv pip install -e . --system --break-system-packages --no-build-isolation
 
-# Optional: install Cute DSL backend dependencies (Blackwell SM100/SM103 only)
-pip install "nvidia-cutlass-dsl[cu13]>=4.5.2" cuda-core apache-tvm-ffi==0.1.6
+# Optional: install Cute DSL backend dependencies
+pip install "nvidia-cutlass-dsl[cu13]>=4.6.1" cuda-core apache-tvm-ffi==0.1.12
 # Or: pip install -e ".[cutedsl]"
 ```
 
@@ -191,9 +191,10 @@ fp4_packed, scale_factors = torch.ops.tllm_linear_lite.fp4_quantize(
 ```python
 from tllm_linear_lite.nvfp4_gemm import nvfp4_gemm
 
-# Auto-dispatch:
+# Backend selection:
 # - cuda_core: M<=16 and N%2==0 and K%16==0
-# - cutedsl: Blackwell (SM100/103), bf16 output, K%32==0, and cutlass-dsl installed
+# - SM100/103/121: CuTe DSL when bf16, K%32==0, and cutlass-dsl is installed
+# - SM120: explicit backend="cutedsl" only, pending an SM120 no-regression matrix
 # - cutlass: K%32==0 and N%32==0
 # - fallback: cublaslt
 output = nvfp4_gemm(
@@ -441,6 +442,8 @@ python tests/test_prologue.py --tune                 # sweep M to find optimal i
 python tests/test_quantize.py                        # quantize correctness + perf
 python tests/test_quantize.py --scale-rule mse       # adaptive 4/6 standalone benchmark
 python tests/test_nvfp4_gemm.py                      # GEMM multi-backend correctness
+python tests/benchmark_sm121_nvfp4_matrix.py --help # SM121 four-backend matrix
+python tests/profile_sm121_nvfp4_matrix_nsys.py --help  # SM121 NVTX/Nsys driver
 python tests/test_nvfp4_linear.py                    # NVFP4DynamicLinear e2e correctness
 python tests/test_fp8_blockscale_quantize.py         # FP8 block-scale quantize correctness
 python tests/test_fp8_blockscale_gemm.py             # FP8 block-scale GEMM + resolver policy
@@ -448,6 +451,10 @@ python tests/test_fp8_blockscale_linear.py           # FP8BlockScaleDynamicLinea
 python tests/test_svdquant_fp8_linear.py             # SVDQuant+FP8 e2e + accuracy-vs-plain-FP8 demo
 ncu --set full -o report python tests/test_quantize.py --ncu  # NCU profiling
 ```
+
+The SM121 Nsys driver uses the `nvtx==0.2.15` Python package. Its module
+docstring contains the complete `nsys profile` command; conservative defaults
+use one prepare, one warmup, and three measured launches per backend.
 
 See [`tests/README.md`](tests/README.md) for full CLI reference, benchmark output format, and sample results.
 
@@ -478,6 +485,12 @@ Derived from `tensorrt_llm/kernels/quantization.*`:
 
 - **Kernel files** (`kernels/`): copied as-is from `_torch/cute_dsl_kernels/blackwell/` -- no TRT-LLM imports (only cutlass DSL + cuda-python)
 - **Runner** (`runner.py`): simplified from `CuteDSLNVFP4BlackwellLinear`, removed TRT-LLM `TunableRunner` ABC and `AutoTuner` dependency
+- **SM120/121 runner** (`sm121_runner.py`): persistent TMA + warp-level
+  block-scaled MMA cooperative/ping-pong kernels, derived from
+  `NVIDIA/cutlass@e64a9136`. M/N/K are compile-time specialized and cached.
+  Explicit `backend="cutedsl"` always runs the single pure CuTe DSL
+  implementation on SM121. CUTLASS and cuBLASLt are benchmark comparators,
+  not per-shape fallbacks for this implementation.
 - **Tuner** (`tuner.py`): ~100-line `SimpleTuner` replaces TRT-LLM's 700-line `AutoTuner`
 
 See comment blocks at top of each file for detailed diff from TRT-LLM originals.
@@ -492,7 +505,7 @@ See comment blocks at top of each file for detailed diff from TRT-LLM originals.
 - [x] `cuda_core_nvfp4_gemm` -- CUDA core NVFP4 GEMM (M<=16, decode)
 - [x] `nvfp4_gemm` -- Unified Python dispatch layer
 - [x] `cutlass_fp4_gemm` -- CUTLASS 3.x NVFP4 GEMM (SM100/103/120, best perf)
-- [x] Cute DSL NVFP4 GEMM -- Python-based Blackwell kernels (SM100/103, JIT compiled)
+- [x] Cute DSL NVFP4 GEMM -- Python-based Blackwell kernels (SM100/103/120/121, JIT compiled)
 - [x] cuBLASLt bias epilogue -- `nvfp4_gemm(..., bias=...)` uses fused epilogue on cublaslt backend
 - [x] Optional fouroversix wrapper -- `tllm_linear_lite.quantize.fp4_quantize(..., backend="fouroversix")`
 - [x] **Quantize kernel v1** -- `opt_quantize_with_block_size_v1`: 16 elements/thread, 256-bit vectorized load (LDG.E.128×2), increased ILP to hide L1TEX scoreboard stalls (~7 cycles, ~40% of CPI); `invokeFP4Quantization` gains optional `kernelVersion` param (0=v0, 1=v1, default=1); FP16/BF16→FP4 path only
