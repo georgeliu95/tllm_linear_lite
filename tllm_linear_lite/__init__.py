@@ -29,6 +29,8 @@ After building, the following PyTorch ops are available:
         a, b, scale_a, scale_b, out_dtype=None) -> Tensor      # P2 Ada-only
     torch.ops.tllm_linear_lite.deep_gemm_fp8_blockscale_gemm(
         a, b, scale_a, scale_b, out_dtype=None) -> Tensor      # P3 Hopper-only
+    torch.ops.tllm_linear_lite.wan_qk_rope(query, key, cos_sin_cache)
+        -> (Tensor, Tensor)
 
 High-level Python APIs (import directly from submodules):
     from tllm_linear_lite.nvfp4_linear import NVFP4DynamicLinear
@@ -39,6 +41,7 @@ High-level Python APIs (import directly from submodules):
     from tllm_linear_lite.svdquant_fp8_linear import convert_to_svdquant_fp8  # one-shot model conversion
     from tllm_linear_lite.svdquant_fp8_linear import collect_act_scales       # optional smoothing calibration
     from tllm_linear_lite.svdquant import svdquant_decompose
+    from tllm_linear_lite.wan_qk_rope import apply_wan_qk_rotary_embedding
 """
 
 import os
@@ -46,18 +49,21 @@ import glob
 
 import torch
 
-# Load the compiled CUDA extension .so which registers ops via TORCH_LIBRARY.
-# We find the .so next to this __init__.py (placed there by setuptools build_ext --inplace).
+# Load every compiled CUDA extension .so that registers ops via TORCH_LIBRARY.
+# Elementwise kernels are intentionally split from the quantize/GEMM extension
+# so they can be rebuilt and iterated independently.
 _dir = os.path.dirname(os.path.abspath(__file__))
-_so_files = glob.glob(os.path.join(_dir, "_C*.so"))
-
-if not _so_files:
-    # Also check parent directory (non-editable install may place it differently)
-    _parent = os.path.dirname(_dir)
-    _so_files = glob.glob(os.path.join(_parent, "tllm_linear_lite", "_C*.so"))
+_parent = os.path.dirname(_dir)
+_so_files: list[str] = []
+for _pattern in ("_C*.so", "_elementwise_C*.so"):
+    _matches = sorted(glob.glob(os.path.join(_dir, _pattern)))
+    if not _matches:
+        _matches = sorted(glob.glob(os.path.join(_parent, _pattern)))
+    _so_files.extend(_matches)
 
 if _so_files:
-    torch.ops.load_library(_so_files[0])
+    for _so_file in _so_files:
+        torch.ops.load_library(_so_file)
 else:
     raise ImportError(
         "tllm_linear_lite CUDA extension not found. "
