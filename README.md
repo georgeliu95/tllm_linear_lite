@@ -33,7 +33,8 @@ Standalone modules for NVFP4 and FP8 block-scale Linear pipelines, extracted fro
 | `nvfp4_gemm(...)` | `tllm_linear_lite.nvfp4_gemm` | Unified dispatch: `cuda_core` if M<=16 and N%2==0 and K%16==0; else `cutedsl` (Blackwell SM100/103/121 + bf16 + K%32==0 + cutlass-dsl; SM120 is force-only pending its own matrix); else `cutlass` if K%32==0 and N%32==0; else `cublaslt` |
 | `fp4_quantize(...)` | `tllm_linear_lite.quantize` | Unified quantize wrapper (`backend="tllm"` or optional `backend="fouroversix"`) |
 | `calculate_nvfp4_global_scale(...)` | `tllm_linear_lite.quantize` | Per-token / global NVFP4 scale (Python wrapper over C++ op) |
-| `CuteDSLNVFP4Runner` / `Sm121NVFP4Runner` | `tllm_linear_lite.cutedsl` | CuTe DSL JIT runners for datacenter Blackwell and SM120/121 respectively (bf16 output) |
+| `CuteDSLNVFP4Runner` | `tllm_linear_lite.cutedsl.runner` | CuTe DSL JIT runner for datacenter Blackwell SM100/103 (bf16 output) |
+| `Sm121NVFP4Runner` | `tllm_linear_lite.cutedsl.sm121_runner` | CuTe DSL JIT runner for consumer Blackwell SM120/121 (bf16 output) |
 | `cuda_prologue(...)` | `tllm_linear_lite.amax` | Single-kernel fused amax + global_scale (recommended for all M) |
 | `cuda_amax(...)` | `tllm_linear_lite.amax` | Single-kernel global amax (raw, without scale computation) |
 | `triton_amax(...)` | `tllm_linear_lite.amax` | Global absolute maximum with autotuning (legacy, slower than cuda_prologue) |
@@ -56,10 +57,11 @@ Standalone modules for NVFP4 and FP8 block-scale Linear pipelines, extracted fro
 tllm_linear_lite/
 ├── setup.py                        # Build script (torch CUDAExtension)
 ├── 3rdparty/
-│   └── cutlass/                    # CUTLASS v4.3.0 (git submodule, header-only)
+│   └── cutlass/                    # CUTLASS @ e64a9136 (git submodule, header-only)
 ├── tllm_linear_lite/               # Python package
 │   ├── __init__.py                 # Loads .so, registers ops
 │   ├── nvfp4_gemm.py              # Unified GEMM dispatch (auto/cutedsl/cutlass/cublaslt/cuda_core)
+│   ├── sm121_version_lock.py       # Immutable SM121 benchmark/runtime evidence
 │   ├── nvfp4_linear.py            # NVFP4DynamicLinear nn.Module (fused quantize + GEMM)
 │   ├── fp8_blockscale_gemm.py     # Unified FP8 block-scale GEMM dispatch
 │   ├── fp8_blockscale_linear.py   # FP8BlockScaleDynamicLinear nn.Module
@@ -73,11 +75,16 @@ tllm_linear_lite/
 │   ├── cutedsl/                    # Cute DSL backend (Python-only, optional)
 │   │   ├── __init__.py             # IS_CUTLASS_DSL_AVAILABLE check
 │   │   ├── runner.py               # CuteDSLNVFP4Runner (simplified from TRT-LLM)
+│   │   ├── sm121_config.py         # SM120/121 production tactic contracts
+│   │   ├── sm121_runner.py         # Shape/L2-aware SM120/121 JIT dispatch
 │   │   ├── tuner.py                # SimpleTuner (minimal tactic profiler)
 │   │   ├── svdquant/               # Vendored fused SVDQuant+NVFP4 Cute DSL runtime
-│   │   └── kernels/                # Copied from TRT-LLM (no modifications)
+│   │   └── kernels/                # Datacenter and consumer Blackwell kernels
 │   │       ├── __init__.py
 │   │       ├── dense_blockscaled_gemm_persistent.py  # Blackwell GEMM kernel (~2000 lines)
+│   │       ├── sm121_blockscaled_gemm_cooperative.py  # SM120/121 cooperative kernel
+│   │       ├── sm121_blockscaled_gemm_pingpong.py     # SM120/121 ping-pong kernel
+│   │       ├── sm121_blockscaled_gemm_dispatch.py     # Warp-MMA dispatch helpers
 │   │       ├── custom_pipeline.py  # PipelineTmaUmma, PipelineUmmaAsync
 │   │       └── utils.py            # make_ptr, griddepcontrol helpers
 │   └── amax/
@@ -112,6 +119,11 @@ tllm_linear_lite/
 └── tests/
     ├── test_quantize.py            # Quantize correctness + perf
     ├── test_nvfp4_gemm.py          # GEMM correctness (vs nn.Linear) + perf
+    ├── test_sm121_nvfp4_gemm.py    # SM121 dispatch/config unit tests
+    ├── test_sm121_runner_segments.py # SM121 scheduler/runner unit tests
+    ├── test_sm121_version_lock.py  # SM121 evidence-lock unit tests
+    ├── benchmark_sm121_nvfp4_matrix.py # 55-shape CUDA-event matrix
+    ├── profile_sm121_nvfp4_matrix_nsys.py # NVTX/Nsys matrix driver
     ├── test_nvfp4_linear.py        # NVFP4DynamicLinear end-to-end correctness
     ├── test_fp8_blockscale_quantize.py # FP8 block-scale quantize correctness
     ├── test_fp8_blockscale_gemm.py     # FP8 block-scale GEMM correctness + dispatch policy
@@ -128,7 +140,9 @@ tllm_linear_lite/
 - Python >= 3.10
 - PyTorch >= 2.4 (with CUDA support)
 - CUDA Toolkit 12.x+ for FP8 blockscale quantize/GEMM.
-- CUDA Toolkit **13.1+** and Blackwell (sm_100a) for the full NVFP4/FP4 build, because FP4 E2M1 paths require PTX ISA 9.1 instructions such as `cvt.rn.satfinite.e2m1x2.f16x2`.
+- CUDA Toolkit **13.1+** and a feature-specific Blackwell target such as
+  `sm_100a` or `sm_121a` for the full NVFP4/FP4 build, because FP4 E2M1 paths
+  require PTX ISA 9.1 instructions such as `cvt.rn.satfinite.e2m1x2.f16x2`.
 
 ## Installation
 
@@ -141,8 +155,11 @@ git submodule update --init --depth 1
 # Hopper/H20/H100 FP8-only build. This is also the default on CUDA 12.x.
 CUDA_HOME=/usr/local/cuda TORCH_CUDA_ARCH_LIST="9.0" pip install -e . --no-build-isolation
 
-# Full Blackwell NVFP4 + FP8 build on CUDA 13.1+.
+# Full Blackwell NVFP4 + FP8 build on B200/SM100 with CUDA 13.1+.
 TLLM_LINEAR_LITE_BUILD_MODE=full TORCH_CUDA_ARCH_LIST="10.0a" pip install -e . --no-build-isolation
+
+# Full Blackwell NVFP4 + FP8 build on DGX Spark/GB10 SM121.
+TLLM_LINEAR_LITE_BUILD_MODE=full TORCH_CUDA_ARCH_LIST="12.1a" pip install -e . --no-build-isolation
 
 # Or with uv
 CUDA_HOME=/usr/local/cuda TORCH_CUDA_ARCH_LIST="9.0" uv pip install -e . --system --break-system-packages --no-build-isolation
@@ -152,8 +169,11 @@ pip install "nvidia-cutlass-dsl[cu13]>=4.6.1" cuda-core apache-tvm-ffi==0.1.12
 # Or: pip install -e ".[cutedsl]"
 ```
 
-> **Note**: `sm_100a` (not `sm_100`) is required. The `a` suffix enables architecture-specific
-> instructions like `cvt.rn.satfinite.e2m1x2.f32` and `__nv_cvt_float_to_e8m0`.
+> **Note**: use the architecture-specific target: `10.0a`/`sm_100a` for
+> B200 and `12.1a`/`sm_121a` for GB10, not `10.0` or `12.1`. CuTe DSL detects
+> an attached SM121 GPU as `sm_121a`, so normally leave `CUTE_DSL_ARCH` unset.
+> If it is explicitly overridden, set it to `sm_121a` for the warp-level
+> NVFP4 MMA kernel.
 
 `TLLM_LINEAR_LITE_BUILD_MODE` accepts `auto` (default), `fp8_only`, and `full`. In `auto`,
 CUDA 12.x builds only the FP8 blockscale extension sources, while CUDA 13.1+ enables the
@@ -442,7 +462,8 @@ python tests/test_prologue.py --tune                 # sweep M to find optimal i
 python tests/test_quantize.py                        # quantize correctness + perf
 python tests/test_quantize.py --scale-rule mse       # adaptive 4/6 standalone benchmark
 python tests/test_nvfp4_gemm.py                      # GEMM multi-backend correctness
-python tests/benchmark_sm121_nvfp4_matrix.py --help # SM121 four-backend matrix
+python -m pytest -q tests/test_sm121_nvfp4_gemm.py tests/test_sm121_runner_segments.py tests/test_sm121_version_lock.py
+python tests/benchmark_sm121_nvfp4_matrix.py --help # SM121 matrix; optional vLLM comparator
 python tests/profile_sm121_nvfp4_matrix_nsys.py --help  # SM121 NVTX/Nsys driver
 python tests/test_nvfp4_linear.py                    # NVFP4DynamicLinear e2e correctness
 python tests/test_fp8_blockscale_quantize.py         # FP8 block-scale quantize correctness
@@ -455,6 +476,10 @@ ncu --set full -o report python tests/test_quantize.py --ncu  # NCU profiling
 The SM121 Nsys driver uses the `nvtx==0.2.15` Python package. Its module
 docstring contains the complete `nsys profile` command; conservative defaults
 use one prepare, one warmup, and three measured launches per backend.
+Treat its output as a per-`(M,N,K)` regression matrix rather than averaging
+unrelated shapes. Cool and repeat any near-1x row with more measured launches
+before classifying it as a regression. Version-locked SM121 comparisons also
+pin `TORCH_CUDA_ARCH_LIST="12.1a"` and the required `SM121_BENCH_*` evidence.
 
 See [`tests/README.md`](tests/README.md) for full CLI reference, benchmark output format, and sample results.
 
@@ -483,14 +508,21 @@ Derived from `tensorrt_llm/kernels/quantization.*`:
 
 ### Cute DSL kernels (`tllm_linear_lite/cutedsl/`)
 
-- **Kernel files** (`kernels/`): copied as-is from `_torch/cute_dsl_kernels/blackwell/` -- no TRT-LLM imports (only cutlass DSL + cuda-python)
+- **Datacenter kernel** (`kernels/dense_blockscaled_gemm_persistent.py`):
+  copied as-is from `_torch/cute_dsl_kernels/blackwell/` -- no TRT-LLM imports
+  (only cutlass DSL + cuda-python).
+- **SM120/121 kernels** (`kernels/sm121_blockscaled_gemm_*.py`): cooperative
+  and ping-pong warp-MMA kernels derived from `NVIDIA/cutlass@e64a9136`, plus
+  the pinned upstream block-scaled dispatch helper.
 - **Runner** (`runner.py`): simplified from `CuteDSLNVFP4BlackwellLinear`, removed TRT-LLM `TunableRunner` ABC and `AutoTuner` dependency
 - **SM120/121 runner** (`sm121_runner.py`): persistent TMA + warp-level
   block-scaled MMA cooperative/ping-pong kernels, derived from
-  `NVIDIA/cutlass@e64a9136`. M/N/K are compile-time specialized and cached.
+  `NVIDIA/cutlass@e64a9136`. M/N/K are compile-time specialized and cached;
+  production dispatch selects L2/topology-aware swizzles and a small-M
+  persistent-grid tactic.
   Explicit `backend="cutedsl"` always runs the single pure CuTe DSL
-  implementation on SM121. CUTLASS and cuBLASLt are benchmark comparators,
-  not per-shape fallbacks for this implementation.
+  implementation on SM120/121. CUTLASS and cuBLASLt are benchmark comparators,
+  not per-shape fallbacks.
 - **Tuner** (`tuner.py`): ~100-line `SimpleTuner` replaces TRT-LLM's 700-line `AutoTuner`
 
 See comment blocks at top of each file for detailed diff from TRT-LLM originals.
