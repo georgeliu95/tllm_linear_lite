@@ -46,9 +46,14 @@
  *              opt_quantize_with_block_size_adaptive kernel (streaming, ~21 R32 peak)
  */
 
+#include <cuda.h>
+#include <cutlass/arch/barrier.h>
+#include <cute/arch/copy_sm90_tma.hpp>
+#include <float.h>
+#include <type_traits>
+
 #include "tllm_compat.cuh"
 #include "quantization.h"
-#include <float.h>
  
  using namespace tensorrt_llm::common;
  
@@ -503,9 +508,9 @@ static __device__ __forceinline__ float atomicMaxFloat(float* addr, float value)
      return SFOffset;
  }
  
- template <class SFType, int CVT_NUM_THREADS_PER_SF>
- __device__ uint8_t* cvt_quant_get_sf_out_offset(std::optional<int> batchIdx, int rowIdx, int colVecIdx,
-     std::optional<int> numRows, int numColVecs, SFType* SFout, QuantizationSFLayout layout)
+template <class SFType, int CVT_NUM_THREADS_PER_SF>
+__device__ uint8_t* cvt_quant_get_sf_out_offset(std::optional<int> batchIdx, int rowIdx, int colVecIdx,
+    std::optional<int> numRows, int numColVecs, SFType* SFout, QuantizationSFLayout layout)
  {
  #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
      // Each thread holds one vector.
@@ -529,6 +534,14 @@ static __device__ __forceinline__ float atomicMaxFloat(float* addr, float value)
          else if (layout == QuantizationSFLayout::LINEAR)
          {
              // Linear row-major layout, no padding required.
+             // TMA processes a complete 16-row tile at the M tail. Unlike the
+             // swizzled layout, linear SF storage has no padded rows, so those
+             // consumers must not form or write an out-of-bounds pointer.
+             if (numRows.has_value() && rowIdx >= numRows.value())
+             {
+                 return nullptr;
+             }
+
              int32_t KTileIdx = colVecIdx / CVT_NUM_THREADS_PER_SF;
  
              int32_t numKTiles = numColVecs;
@@ -545,11 +558,29 @@ static __device__ __forceinline__ float atomicMaxFloat(float* addr, float value)
          }
      }
  #endif
-     return nullptr;
- }
- 
- template <BlockScaleQuantizationType quantization_type, class Type, int SF_VEC_SIZE, bool UE8M0_SF>
- __global__ void
+    return nullptr;
+}
+
+__device__ __forceinline__ uint8_t* getTmaSwizzledSfOut(
+    uint32_t* sfOut, int batchIdx, int rowIdx, int colVecIdx,
+    int64_t mTileStride, int64_t bTileStride)
+{
+    if (sfOut == nullptr)
+    {
+        return nullptr;
+    }
+
+    int64_t const offset = static_cast<int64_t>(batchIdx) * bTileStride
+        + static_cast<int64_t>(rowIdx >> 7) * mTileStride
+        + static_cast<int64_t>(colVecIdx >> 2) * 512
+        + static_cast<int64_t>(rowIdx & 31) * 16
+        + static_cast<int64_t>((rowIdx >> 5) & 3) * 4
+        + (colVecIdx & 3);
+    return reinterpret_cast<uint8_t*>(sfOut) + offset;
+}
+
+template <BlockScaleQuantizationType quantization_type, class Type, int SF_VEC_SIZE, bool UE8M0_SF>
+__global__ void
  #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
      __launch_bounds__(512, 4) quantize_with_block_size(
  #else
@@ -713,9 +744,108 @@ struct __align__(32) PackedVec_Opt
 };
 
 /*
- * Load 32 bytes (256 bits) from global memory using two consecutive 128-bit loads.
- * The two-instruction sequence guarantees LDG.E.128 in SASS, which is optimal for
- * 32-byte aligned global loads. A single 256-bit PTX load is not available on sm_100.
+ * Four-stage TMA tile shared by the generic and SM120-optimized quantizers.
+ *
+ * One producer warp loads a 16x512 element tile. Eight consumer warps each
+ * own 64 columns and quantize two groups of eight rows, with four lanes per
+ * row and 16 input elements per lane.
+ */
+template <class Type>
+struct TmaQuantizationTraits
+{
+    static_assert(std::is_same_v<Type, half>
+#ifdef ENABLE_BF16
+            || std::is_same_v<Type, __nv_bfloat16>
+#endif
+        ,
+        "TMA quantization only supports FP16 and BF16 input");
+
+    using SmemType = Type;
+
+    static constexpr int TMA_ROW_TILE = 16;
+    static constexpr int TMA_COL_TILE = 64;
+    static constexpr int NUM_STAGES = 4;
+    static constexpr int NUM_CONSUMER_WARPS = 8;
+    static constexpr int THREADS_PER_ROW = 4;
+    static constexpr int ROWS_PER_WARP = 8;
+    static constexpr int ROW_ITERATIONS = TMA_ROW_TILE / ROWS_PER_WARP;
+    static constexpr int ELTS_PER_THREAD = CVT_OPT_ELTS_PER_THREAD;
+    static constexpr int SMEM_COLS = NUM_CONSUMER_WARPS * TMA_COL_TILE;
+    static constexpr int SMEM_STAGE_SIZE = TMA_ROW_TILE * SMEM_COLS;
+    static constexpr size_t SMEM_DATA_SIZE = NUM_STAGES * SMEM_STAGE_SIZE * sizeof(SmemType);
+
+    struct ThreadIndexing
+    {
+        int const colIdxLocal;
+        int const rowIdxLocal;
+        int const baseColIdx;
+        int const baseColVecIdx;
+        int colIdx;
+        int colVecIdx;
+
+        __device__ ThreadIndexing(int laneIdx, int consumerWarpIdx)
+            : colIdxLocal(laneIdx % THREADS_PER_ROW)
+            , rowIdxLocal(laneIdx / THREADS_PER_ROW)
+            , baseColIdx(consumerWarpIdx * TMA_COL_TILE + colIdxLocal * ELTS_PER_THREAD)
+            , baseColVecIdx(consumerWarpIdx * (TMA_COL_TILE / ELTS_PER_THREAD) + colIdxLocal)
+            , colIdx(baseColIdx)
+            , colVecIdx(baseColVecIdx)
+        {
+        }
+
+        __device__ void reset()
+        {
+            colIdx = baseColIdx;
+            colVecIdx = baseColVecIdx;
+        }
+
+        __device__ void advanceCol()
+        {
+            colIdx += NUM_CONSUMER_WARPS * TMA_COL_TILE;
+            colVecIdx = colIdx / ELTS_PER_THREAD;
+        }
+
+        __device__ void advanceColOnly()
+        {
+            colIdx += NUM_CONSUMER_WARPS * TMA_COL_TILE;
+        }
+    };
+
+    template <class PackedVec>
+    __device__ static PackedVec loadInputVec(
+        float4 const* baseFloat4, int threadRowIdxLocal, int threadColIdxLocal)
+    {
+        // TMA SWIZZLE_128B permutes each row's eight float4 values by row XOR column.
+        int const swizzledCol = threadColIdxLocal * 2;
+        int const float4Idx0 = threadRowIdxLocal * (TMA_COL_TILE / 8)
+            + (threadRowIdxLocal ^ swizzledCol);
+        int const float4Idx1 = threadRowIdxLocal * (TMA_COL_TILE / 8)
+            + (threadRowIdxLocal ^ (swizzledCol + 1));
+
+        float4 loadData[2];
+        loadData[0] = baseFloat4[float4Idx0];
+        loadData[1] = baseFloat4[float4Idx1];
+        return reinterpret_cast<PackedVec&>(loadData[0]);
+    }
+};
+
+enum class TmaQuantizationVariant
+{
+    GENERIC,
+    SM120_OPTIMIZED,
+};
+
+constexpr size_t TMA_QUANTIZATION_BARRIER_SECTION_SIZE = 1024;
+
+template <class Type>
+constexpr size_t getTmaQuantizationSmemSize()
+{
+    return TMA_QUANTIZATION_BARRIER_SECTION_SIZE + TmaQuantizationTraits<Type>::SMEM_DATA_SIZE;
+}
+
+/*
+ * Fallback 32-byte load using two consecutive 128-bit operations.
+ * This remains the established path for older targets and adaptive quantization.
  */
 template <class T>
 __device__ __forceinline__ void load_256bit(T* dst, void const* src)
@@ -737,6 +867,79 @@ __device__ __forceinline__ void load_256bit(T* dst, void const* src)
         : "=r"(dst_u32[4]), "=r"(dst_u32[5]), "=r"(dst_u32[6]), "=r"(dst_u32[7])
         : "l"(src_char + 16)
     );
+}
+
+/*
+ * PTX ISA 8.8 (CUDA 12.9+) adds native 256-bit vector loads for sm_100+.
+ * Keep this helper separate so only the SM120 v1 path opts into the wide
+ * operation after checking the input address at runtime.
+ */
+template <class T>
+__device__ __forceinline__ void load_256bit_v8(T* dst, void const* src)
+{
+    static_assert(sizeof(T) == 32, "load_256bit_v8 requires T to be exactly 32 bytes");
+    uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(dst);
+
+    asm volatile(
+        "ld.global.v8.u32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+        : "=r"(dst_u32[0]), "=r"(dst_u32[1]), "=r"(dst_u32[2]), "=r"(dst_u32[3]),
+          "=r"(dst_u32[4]), "=r"(dst_u32[5]), "=r"(dst_u32[6]), "=r"(dst_u32[7])
+        : "l"(src)
+    );
+}
+
+/*
+ * A contiguous tensor can start at a non-zero storage offset. Load it at the
+ * FP16/BF16 element's natural two-byte alignment when neither vector-load
+ * alignment contract is satisfied.
+ */
+template <class T>
+__device__ __forceinline__ void load_256bit_naturally_aligned(T* dst, void const* src)
+{
+    static_assert(sizeof(T) == 32, "load_256bit_naturally_aligned requires T to be exactly 32 bytes");
+    uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(dst);
+    char const* src_char = reinterpret_cast<char const*>(src);
+
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+    {
+        uint16_t low;
+        uint16_t high;
+        asm volatile("ld.global.u16 %0, [%1];" : "=h"(low) : "l"(src_char + i * 4));
+        asm volatile("ld.global.u16 %0, [%1];" : "=h"(high) : "l"(src_char + i * 4 + 2));
+        dst_u32[i] = static_cast<uint32_t>(low) | (static_cast<uint32_t>(high) << 16);
+    }
+}
+
+template <class T>
+__device__ __forceinline__ void load_256bit_128_or_naturally_aligned(T* dst, void const* src)
+{
+    uintptr_t const address = reinterpret_cast<uintptr_t>(src);
+
+    if ((address & 15U) == 0)
+    {
+        load_256bit(dst, src);
+        return;
+    }
+
+    load_256bit_naturally_aligned(dst, src);
+}
+
+template <class T>
+__device__ __forceinline__ void load_256bit_for_pointer(T* dst, void const* src)
+{
+    uintptr_t const address = reinterpret_cast<uintptr_t>(src);
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) &&                                                        \
+    ((__CUDACC_VER_MAJOR__ > 12) || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 9))
+    if ((address & 31U) == 0)
+    {
+        load_256bit_v8(dst, src);
+        return;
+    }
+#endif
+
+    load_256bit_128_or_naturally_aligned(dst, src);
 }
 
 /*
@@ -839,7 +1042,7 @@ __device__ uint64_t cvt_warp_fp16_to_fp4_impl_opt(VecType& vec, float SFScaleVal
  *
  * Key differences from v0 (quantize_with_block_size):
  * - ELTS_PER_THREAD: 16 instead of 8
- * - PackedVec: 32 bytes instead of 16 bytes (32-byte aligned vectorized load via load_256bit)
+ * - PackedVec: 32 bytes instead of 16 bytes (SM120 uses a native 256-bit load)
  * - Output: uint64_t (16 e2m1 values) instead of uint32_t (8 e2m1 values)
  * - numColThreads: numCols / 16 instead of numCols / 8
  *
@@ -848,7 +1051,9 @@ __device__ uint64_t cvt_warp_fp16_to_fp4_impl_opt(VecType& vec, float SFScaleVal
  */
 template <BlockScaleQuantizationType quantization_type, class Type, int SF_VEC_SIZE, bool UE8M0_SF>
 __global__ void
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    __launch_bounds__(512, 3) opt_quantize_with_block_size_v1(
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
     __launch_bounds__(512, 4) opt_quantize_with_block_size_v1(
 #else
 opt_quantize_with_block_size_v1(
@@ -887,6 +1092,17 @@ opt_quantize_with_block_size_v1(
         {
             for (int colIdx = threadIdx.x; colIdx < numColThreadsForSf; colIdx += blockDim.x)
             {
+                int64_t inOffset = static_cast<int64_t>(batchIdx * numRows + rowIdx) * numColThreads + colIdx;
+                bool const hasInput = rowIdx < numRows && colIdx < numColThreads;
+                PackedVec in_vec;
+                if (hasInput)
+                {
+                    // Issue the input load before independent SF/output address
+                    // calculations so their integer work can cover load latency.
+                    load_256bit_for_pointer(
+                        &in_vec, reinterpret_cast<char const*>(in) + inOffset * sizeof(PackedVec));
+                }
+
                 std::optional<int> optionalBatchIdx = batchIdx;
                 std::optional<int> optionalNumRows = numRows;
 
@@ -894,7 +1110,6 @@ opt_quantize_with_block_size_v1(
                 auto sf_out = cvt_quant_get_sf_out_offset<uint32_t, CVT_NUM_THREADS_PER_SF>(
                     optionalBatchIdx, rowIdx, colIdx, optionalNumRows, numPaddedCols / SF_VEC_SIZE, SFout, layout);
 
-                int64_t inOffset = static_cast<int64_t>(batchIdx * numRows + rowIdx) * numColThreads + colIdx;
                 int64_t outOffset = static_cast<int64_t>(batchIdx * numRows + rowIdx) * numPaddedColThreads + colIdx;
 
                 // Zero out padded columns in the output tensor.
@@ -914,11 +1129,6 @@ opt_quantize_with_block_size_v1(
                 }
                 else
                 {
-                    // Load the input vector using 256-bit vectorized load (two 128-bit loads).
-                    // This guarantees LDG.E.128 instructions in SASS. See load_256bit() for details.
-                    PackedVec in_vec;
-                    load_256bit(&in_vec, reinterpret_cast<char const*>(in) + inOffset * sizeof(PackedVec));
-
                     // Dispatch the v1 quantization implementation (16 elements, uint64_t output).
                     reinterpret_cast<uint64_t*>(out)[outOffset]
                         = cvt_warp_fp16_to_fp4_impl_opt<Type, SF_VEC_SIZE, UE8M0_SF>(in_vec, SFScaleVal, sf_out);
@@ -926,6 +1136,276 @@ opt_quantize_with_block_size_v1(
             }
         }
     }
+    asm volatile("griddepcontrol.launch_dependents;");
+#endif
+}
+
+/*
+ * TMA quantizer: one producer warp and eight consumer warps.
+ * The host path guarantees FP16/BF16 input, SF_VEC_SIZE=16, and a column
+ * count divisible by the 512-element TMA tile.
+ */
+template <class Type, TmaQuantizationVariant Variant = TmaQuantizationVariant::GENERIC>
+__global__ void
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    __launch_bounds__(288, 2) opt_quantize_with_block_size_tma(
+#else
+opt_quantize_with_block_size_tma(
+#endif
+        int32_t numbatches, int32_t numRows, int32_t numCols, int32_t numPaddedCols, Type const* in,
+        float const* SFScale, uint32_t* out, uint32_t* SFout, QuantizationSFLayout layout,
+        const __grid_constant__ CUtensorMap tensorMap)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    using Traits = TmaQuantizationTraits<Type>;
+    using SmemType = typename Traits::SmemType;
+    using TmaBarrier = cutlass::arch::ClusterTransactionBarrier;
+    using PackedVec = PackedVec_Opt<Type>;
+
+    static constexpr int SF_VEC_SIZE = 16;
+    static constexpr int CVT_NUM_THREADS_PER_SF = SF_VEC_SIZE / Traits::ELTS_PER_THREAD;
+    static constexpr bool IS_SM120_OPTIMIZED = Variant == TmaQuantizationVariant::SM120_OPTIMIZED;
+    static_assert(CVT_NUM_THREADS_PER_SF == 1, "TMA quantization requires one thread per scale-factor vector");
+    static_assert(sizeof(PackedVec) == sizeof(Type) * Traits::ELTS_PER_THREAD, "Vec size is not matched.");
+
+    int const warpIdx = threadIdx.x / CVT_FP4_THREADS_PER_WARP;
+    int const laneIdx = threadIdx.x % CVT_FP4_THREADS_PER_WARP;
+
+    // SWIZZLE_128B requires at least 128-byte alignment; reserve the trailing
+    // 1024 bytes for the full/empty transaction barriers.
+    extern __shared__ __align__(1024) uint8_t smemRaw[];
+    SmemType* smem = reinterpret_cast<SmemType*>(smemRaw);
+    auto* fullBarriers = reinterpret_cast<TmaBarrier*>(smemRaw + Traits::SMEM_DATA_SIZE);
+    auto* emptyBarriers = fullBarriers + Traits::NUM_STAGES;
+
+    float const SFScaleVal = SFScale[0];
+    bool const isSfSwizzledLayout = layout == QuantizationSFLayout::SWIZZLED;
+    int const numPaddedRowsForSf = IS_SM120_OPTIMIZED
+        ? PadUpFn(numRows, 128)
+        : (isSfSwizzledLayout ? PadUpFn(numRows, 128) : numRows);
+    int64_t const sfMTileStride = static_cast<int64_t>(numPaddedCols) * 8;
+    int64_t const sfBTileStride
+        = static_cast<int64_t>(PadUpFn(numRows, 128) / 128) * sfMTileStride;
+    static constexpr int SF_POINTER_ADVANCE
+        = (Traits::NUM_CONSUMER_WARPS * Traits::TMA_COL_TILE / SF_VEC_SIZE / 4) * 512;
+
+    asm volatile("griddepcontrol.wait;");
+
+    if (warpIdx == 0 && laneIdx == 0)
+    {
+#pragma unroll
+        for (int stage = 0; stage < Traits::NUM_STAGES; ++stage)
+        {
+            fullBarriers[stage].init(1);
+            emptyBarriers[stage].init(Traits::NUM_CONSUMER_WARPS);
+#pragma unroll
+            for (int consumerWarp = 0; consumerWarp < Traits::NUM_CONSUMER_WARPS; ++consumerWarp)
+            {
+                emptyBarriers[stage].arrive();
+            }
+        }
+        cutlass::arch::fence_barrier_init();
+    }
+    __syncthreads();
+
+    uint32_t stageIdx = 0;
+    uint32_t phase = 0;
+
+    if (warpIdx == 0 && laneIdx == 0)
+    {
+        for (int rowIdx = blockIdx.x * Traits::TMA_ROW_TILE; rowIdx < numPaddedRowsForSf;
+             rowIdx += gridDim.x * Traits::TMA_ROW_TILE)
+        {
+            for (int batchIdx = 0; batchIdx < numbatches; ++batchIdx)
+            {
+                for (int colIdx = 0; colIdx < numCols;
+                     colIdx += Traits::NUM_CONSUMER_WARPS * Traits::TMA_COL_TILE)
+                {
+                    emptyBarriers[stageIdx].wait(phase);
+
+                    cute::SM90_TMA_LOAD_3D::copy(&tensorMap,
+                        reinterpret_cast<uint64_t*>(&fullBarriers[stageIdx]), 0ULL,
+                        smem + stageIdx * Traits::SMEM_STAGE_SIZE, 0,
+                        batchIdx * numRows + rowIdx, colIdx / Traits::TMA_COL_TILE);
+                    fullBarriers[stageIdx].arrive_and_expect_tx(
+                        Traits::SMEM_STAGE_SIZE * sizeof(SmemType));
+
+                    stageIdx = stageIdx == Traits::NUM_STAGES - 1 ? 0 : stageIdx + 1;
+                    phase ^= stageIdx == 0;
+                }
+            }
+        }
+    }
+    else if (warpIdx >= 1 && warpIdx <= Traits::NUM_CONSUMER_WARPS)
+    {
+        int const consumerWarpIdx = warpIdx - 1;
+        typename Traits::ThreadIndexing threadIndex(laneIdx, consumerWarpIdx);
+
+        for (int rowIdx = blockIdx.x * Traits::TMA_ROW_TILE; rowIdx < numPaddedRowsForSf;
+             rowIdx += gridDim.x * Traits::TMA_ROW_TILE)
+        {
+            for (int batchIdx = 0; batchIdx < numbatches; ++batchIdx)
+            {
+                std::optional<int> optionalBatchIdx = batchIdx;
+                std::optional<int> optionalNumRows = numRows;
+                threadIndex.reset();
+
+                uint8_t* sfOutRows[Traits::ROW_ITERATIONS];
+                uint64_t* outputRows[Traits::ROW_ITERATIONS];
+                if constexpr (IS_SM120_OPTIMIZED)
+                {
+#pragma unroll
+                    for (int rowIteration = 0; rowIteration < Traits::ROW_ITERATIONS; ++rowIteration)
+                    {
+                        int const threadRowIdxGlobal = rowIdx + threadIndex.rowIdxLocal
+                            + rowIteration * Traits::ROWS_PER_WARP;
+                        sfOutRows[rowIteration] = getTmaSwizzledSfOut(
+                            SFout, batchIdx, threadRowIdxGlobal, threadIndex.colVecIdx,
+                            sfMTileStride, sfBTileStride);
+
+                        if (threadRowIdxGlobal < numRows)
+                        {
+                            int64_t const rowOffset
+                                = static_cast<int64_t>(batchIdx * numRows + threadRowIdxGlobal)
+                                * numPaddedCols;
+                            outputRows[rowIteration] = reinterpret_cast<uint64_t*>(out)
+                                + (rowOffset + threadIndex.colIdx) / Traits::ELTS_PER_THREAD;
+                        }
+                        else
+                        {
+                            outputRows[rowIteration] = nullptr;
+                        }
+                    }
+                }
+
+                for (int colIdx = 0; colIdx < numCols;
+                     colIdx += Traits::NUM_CONSUMER_WARPS * Traits::TMA_COL_TILE)
+                {
+                    fullBarriers[stageIdx].wait(phase);
+
+                    SmemType* smemStage = smem + stageIdx * Traits::SMEM_STAGE_SIZE;
+                    PackedVec preloadedRows[Traits::ROW_ITERATIONS];
+                    if constexpr (IS_SM120_OPTIMIZED)
+                    {
+#pragma unroll
+                        for (int rowIteration = 0; rowIteration < Traits::ROW_ITERATIONS; ++rowIteration)
+                        {
+                            float4 const* baseFloat4 = reinterpret_cast<float4 const*>(
+                                smemStage + consumerWarpIdx * Traits::TMA_COL_TILE * Traits::TMA_ROW_TILE
+                                + rowIteration * Traits::TMA_COL_TILE * Traits::ROWS_PER_WARP);
+                            preloadedRows[rowIteration] = Traits::template loadInputVec<PackedVec>(
+                                baseFloat4, threadIndex.rowIdxLocal, threadIndex.colIdxLocal);
+                        }
+                    }
+
+#pragma unroll
+                    for (int rowIteration = 0; rowIteration < Traits::ROW_ITERATIONS; ++rowIteration)
+                    {
+                        int const threadRowIdxGlobal = rowIdx + threadIndex.rowIdxLocal
+                            + rowIteration * Traits::ROWS_PER_WARP;
+                        uint64_t* threadOut;
+                        uint8_t* sfOut;
+                        if constexpr (IS_SM120_OPTIMIZED)
+                        {
+                            threadOut = outputRows[rowIteration];
+                            sfOut = sfOutRows[rowIteration];
+                        }
+                        else
+                        {
+                            int64_t const rowOffset
+                                = static_cast<int64_t>(batchIdx * numRows + threadRowIdxGlobal)
+                                * numPaddedCols;
+                            int64_t const threadOutOffset
+                                = (rowOffset + threadIndex.colIdx) / Traits::ELTS_PER_THREAD;
+                            threadOut = reinterpret_cast<uint64_t*>(out) + threadOutOffset;
+                            sfOut = cvt_quant_get_sf_out_offset<uint32_t, CVT_NUM_THREADS_PER_SF>(
+                                optionalBatchIdx, threadRowIdxGlobal, threadIndex.colVecIdx, optionalNumRows,
+                                numPaddedCols / SF_VEC_SIZE, SFout, layout);
+
+                            if (threadRowIdxGlobal < numRows && threadIndex.colIdx >= numCols
+                                && threadIndex.colIdx < numPaddedCols)
+                            {
+                                *threadOut = 0ull;
+                            }
+                        }
+
+                        bool const hasInput = IS_SM120_OPTIMIZED
+                            ? threadRowIdxGlobal < numRows
+                            : threadRowIdxGlobal < numRows && threadIndex.colIdx < numCols;
+                        if (!hasInput)
+                        {
+                            if (sfOut != nullptr)
+                            {
+                                sfOut[0] = 0x00;
+                            }
+                        }
+                        else
+                        {
+                            PackedVec inVec;
+                            if constexpr (IS_SM120_OPTIMIZED)
+                            {
+                                inVec = preloadedRows[rowIteration];
+                            }
+                            else
+                            {
+                                float4 const* baseFloat4 = reinterpret_cast<float4 const*>(
+                                    smemStage + consumerWarpIdx * Traits::TMA_COL_TILE * Traits::TMA_ROW_TILE
+                                    + rowIteration * Traits::TMA_COL_TILE * Traits::ROWS_PER_WARP);
+                                inVec = Traits::template loadInputVec<PackedVec>(
+                                    baseFloat4, threadIndex.rowIdxLocal, threadIndex.colIdxLocal);
+                            }
+
+                            uint64_t const quantized
+                                = cvt_warp_fp16_to_fp4_impl_opt<Type, SF_VEC_SIZE, false>(
+                                    inVec, SFScaleVal, sfOut);
+                            if constexpr (IS_SM120_OPTIMIZED)
+                            {
+                                asm volatile("st.global.L1::no_allocate.u64 [%0], %1;"
+                                             :
+                                             : "l"(threadOut), "l"(quantized)
+                                             : "memory");
+                            }
+                            else
+                            {
+                                *threadOut = quantized;
+                            }
+                        }
+                    }
+
+                    if constexpr (IS_SM120_OPTIMIZED)
+                    {
+                        threadIndex.advanceColOnly();
+#pragma unroll
+                        for (int rowIteration = 0; rowIteration < Traits::ROW_ITERATIONS; ++rowIteration)
+                        {
+                            if (sfOutRows[rowIteration] != nullptr)
+                            {
+                                sfOutRows[rowIteration] += SF_POINTER_ADVANCE;
+                            }
+                            if (outputRows[rowIteration] != nullptr)
+                            {
+                                outputRows[rowIteration]
+                                    += Traits::NUM_CONSUMER_WARPS * Traits::TMA_COL_TILE
+                                    / Traits::ELTS_PER_THREAD;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        threadIndex.advanceCol();
+                    }
+                    if (laneIdx == 0)
+                    {
+                        emptyBarriers[stageIdx].arrive();
+                    }
+
+                    stageIdx = stageIdx == Traits::NUM_STAGES - 1 ? 0 : stageIdx + 1;
+                    phase ^= stageIdx == 0;
+                }
+            }
+        }
+    }
+
     asm volatile("griddepcontrol.launch_dependents;");
 #endif
 }
@@ -1276,7 +1756,8 @@ opt_quantize_with_block_size_adaptive(
                 else
                 {
                     PackedVec in_vec;
-                    load_256bit(&in_vec, reinterpret_cast<char const*>(in) + inOffset * sizeof(PackedVec));
+                    load_256bit_128_or_naturally_aligned(
+                        &in_vec, reinterpret_cast<char const*>(in) + inOffset * sizeof(PackedVec));
 
                     reinterpret_cast<uint64_t*>(out)[outOffset]
                         = cvt_warp_fp16_to_fp4_adaptive<Type, SF_VEC_SIZE, Rule>(in_vec, SFScaleVal, sf_out);

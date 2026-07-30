@@ -8,7 +8,7 @@ Standalone modules for NVFP4 and FP8 block-scale Linear pipelines, extracted fro
 
 | Op | Signature | Description |
 |----|-----------|-------------|
-| `torch.ops.tllm_linear_lite.fp4_quantize` | `(input, globalScale?, sfVecSize, sfUseUE8M0, isSfSwizzledLayout) -> (Tensor, Tensor)` | Block-wise FP4 (E2M1) quantization with FP8 E4M3 scale factors |
+| `torch.ops.tllm_linear_lite.fp4_quantize` | `(input, globalScale?, sfVecSize, sfUseUE8M0=False, isSfSwizzledLayout=True, kernelVersion=1, scaleRule=0) -> (Tensor, Tensor)` | Block-wise FP4 (E2M1) quantization with FP8 E4M3 scale factors; `AUTO` selects LDG or `TMA_GENERIC` on SM120 by workload size, while `TMA_SM120_OPT` is an explicit profiling/optimization path |
 | `torch.ops.tllm_linear_lite.calculate_nvfp4_global_scale` | `(input, tokensPerBatch?) -> Tensor` | Per-token global scale computation for NVFP4 |
 | `torch.ops.tllm_linear_lite.calculate_global_amax` | `(input, quantRange=0, eps=1e-12) -> Tensor` | Single-kernel global amax + optional fused global_scale (last-block reduction) |
 | `torch.ops.tllm_linear_lite.fp8_blockscale_quantize_1x128` | `(input, sf_layout=0, use_ue8m0=False) -> (Tensor, Tensor)` | FP8 E4M3 activation quantization with 1x128 FP32 block scales |
@@ -117,7 +117,8 @@ tllm_linear_lite/
 │       ├── fp4_gemm_fp16.cu        # Template instantiations (half, 51 kernels)
 │       └── fp4_gemm_bf16.cu        # Template instantiations (bf16, 51 kernels)
 └── tests/
-    ├── test_quantize.py            # Quantize correctness + perf
+    ├── test_quantize.py            # Quantize correctness + perf + SM120 tail checks
+    ├── test_sm120_quantize_contract.py # SM120 dispatch/bounds source contracts
     ├── test_nvfp4_gemm.py          # GEMM correctness (vs nn.Linear) + perf
     ├── test_sm121_nvfp4_gemm.py    # SM121 dispatch/config unit tests
     ├── test_sm121_runner_segments.py # SM121 scheduler/runner unit tests
@@ -141,7 +142,7 @@ tllm_linear_lite/
 - PyTorch >= 2.4 (with CUDA support)
 - CUDA Toolkit 12.x+ for FP8 blockscale quantize/GEMM.
 - CUDA Toolkit **13.1+** and a feature-specific Blackwell target such as
-  `sm_100a` or `sm_121a` for the full NVFP4/FP4 build, because FP4 E2M1 paths
+  `sm_100a`, `sm_120a`, or `sm_121a` for the full NVFP4/FP4 build, because FP4 E2M1 paths
   require PTX ISA 9.1 instructions such as `cvt.rn.satfinite.e2m1x2.f16x2`.
 
 ## Installation
@@ -158,6 +159,9 @@ CUDA_HOME=/usr/local/cuda TORCH_CUDA_ARCH_LIST="9.0" pip install -e . --no-build
 # Full Blackwell NVFP4 + FP8 build on B200/SM100 with CUDA 13.1+.
 TLLM_LINEAR_LITE_BUILD_MODE=full TORCH_CUDA_ARCH_LIST="10.0a" pip install -e . --no-build-isolation
 
+# Full Blackwell NVFP4 + FP8 build on RTX PRO Blackwell/SM120.
+TLLM_LINEAR_LITE_BUILD_MODE=full TORCH_CUDA_ARCH_LIST="12.0a" pip install -e . --no-build-isolation
+
 # Full Blackwell NVFP4 + FP8 build on DGX Spark/GB10 SM121.
 TLLM_LINEAR_LITE_BUILD_MODE=full TORCH_CUDA_ARCH_LIST="12.1a" pip install -e . --no-build-isolation
 
@@ -170,7 +174,8 @@ pip install "nvidia-cutlass-dsl[cu13]>=4.6.1" cuda-core apache-tvm-ffi==0.1.12
 ```
 
 > **Note**: use the architecture-specific target: `10.0a`/`sm_100a` for
-> B200 and `12.1a`/`sm_121a` for GB10, not `10.0` or `12.1`. CuTe DSL detects
+> B200, `12.0a`/`sm_120a` for RTX PRO Blackwell, and `12.1a`/`sm_121a` for
+> GB10, not their non-`a` variants. CuTe DSL detects
 > an attached SM121 GPU as `sm_121a`, so normally leave `CUTE_DSL_ARCH` unset.
 > If it is explicitly overridden, set it to `sm_121a` for the warp-level
 > NVFP4 MMA kernel.
@@ -204,7 +209,23 @@ global_scale = 448.0 * 6.0 / x.abs().amax().float()
 fp4_packed, scale_factors = torch.ops.tllm_linear_lite.fp4_quantize(
     x, global_scale, 16, False, True  # sfVecSize=16, sfUseUE8M0=False, swizzled=True
 )
+
+# Explicit SM120 TMA optimization path. The default kernelVersion=1 (AUTO)
+# keeps the measured production dispatcher; kernelVersion=3
+# (TMA_SM120_OPT) opts into the pointer/preload/no-allocate specialization.
+fp4_packed_sm120_opt, scale_factors_sm120_opt = torch.ops.tllm_linear_lite.fp4_quantize(
+    x, global_scale, 16, False, True, 3, 0
+)
 ```
+
+`kernelVersion` is an ABI-stable integer selector:
+
+| Value | Name | Contract |
+|---:|---|---|
+| `0` | `ORIGINAL` | Original 8-elements/thread kernel |
+| `1` | `AUTO` | Production default. On SM120, standard FP16/BF16 NVFP4 with swizzled scales selects `TMA_GENERIC` at `M >= 1024`, `K % 512 == 0`, 16-byte input alignment, and at least `2^27` input elements; other inputs use the optimized LDG kernel |
+| `2` | `TMA_GENERIC` | Explicit Blackwell FP16/BF16 NVFP4 TMA route; `M >= 1024`, `K % 512 == 0`, 16-byte input alignment; linear and swizzled scale layouts supported |
+| `3` | `TMA_SM120_OPT` | Explicit SM120-only TMA specialization; same shape/type requirements as value 2 and requires swizzled scale layout |
 
 ### NVFP4 GEMM
 
@@ -461,6 +482,8 @@ python tests/test_prologue.py                        # prologue (amax) correctne
 python tests/test_prologue.py --tune                 # sweep M to find optimal implementation
 python tests/test_quantize.py                        # quantize correctness + perf
 python tests/test_quantize.py --scale-rule mse       # adaptive 4/6 standalone benchmark
+python -m unittest tests.test_sm120_quantize_contract # CPU-only SM120 source contracts
+compute-sanitizer --tool memcheck python tests/test_quantize.py --tma-linear-tail-check
 python tests/test_nvfp4_gemm.py                      # GEMM multi-backend correctness
 python -m pytest -q tests/test_sm121_nvfp4_gemm.py tests/test_sm121_runner_segments.py tests/test_sm121_version_lock.py
 python tests/benchmark_sm121_nvfp4_matrix.py --help # SM121 matrix; optional vLLM comparator
@@ -491,8 +514,9 @@ Derived from `tensorrt_llm/kernels/quantization.*`:
 - **Replaced** 8 TRT-LLM internal headers with a single `tllm_compat.cuh`
 - **Removed** non-FP4 code (INT8, per-token INT8/FP8, MXFP8)
 - **Kept** FP4 block quantization, block scale interleave, per-token global scale
-- **Optimized** v1 kernel: 16 elements/thread with 256-bit vectorized load (LDG.E.128×2), increased ILP to hide L1TEX scoreboard stalls
+- **Optimized** v1 kernel: 16 elements/thread with an alignment-aware 256-bit input path (native wide load on aligned SM120 input, two 128-bit loads on 16-byte alignment, and a natural-alignment fallback), plus increased ILP to hide L1TEX scoreboard stalls
 - **Added** FourOverSix adaptive 4/6 kernel (`opt_quantize_with_block_size_adaptive`): per-block fake-quant at r=6 and r=4, picks lower error (MSE/MAE/ABS_MAX); streaming design, ~40 R32 registers (launch_bounds 512×3)
+- **Added** SM120 NVFP4 production dispatch: `AUTO` uses native 256-bit LDG for aligned smaller workloads (with an alignment-safe fallback) and the four-stage, warp-specialized `TMA_GENERIC` kernel for large workloads. Explicit `TMA_SM120_OPT` retains incremental SF/output pointers, two-row preload, and L1 no-allocate packed-value stores for profiling and further tuning without changing the default dispatcher.
 - **Added** `computeGlobalAmaxKernel` (single-kernel prologue): last-block reduction pattern — each CTA computes per-block amax via float4 load + `blockReduceMaxV2`, last CTA reduces all partials and writes both amax and `quantRange/amax`. No zero-init, no extra kernels, pre-allocated buffers. ~9 us raw / ~12 us end-to-end on B200 for M=128 K=6144.
 - **Added** FP8 block-scale quantize (`fp8_blockscale_quantize_op.cu`): activation 1x128 FP8 E4M3 with row-major or deep_gemm scale layouts, plus weight 128x128 FP8 E4M3 scales shared by all FP8 backends. Host-side checks reject SM<89 before launching the guarded kernels.
 - See comment blocks at top of each `.h` / `.cuh` / `.cu` file for detailed diff
@@ -540,7 +564,7 @@ See comment blocks at top of each file for detailed diff from TRT-LLM originals.
 - [x] Cute DSL NVFP4 GEMM -- Python-based Blackwell kernels (SM100/103/120/121, JIT compiled)
 - [x] cuBLASLt bias epilogue -- `nvfp4_gemm(..., bias=...)` uses fused epilogue on cublaslt backend
 - [x] Optional fouroversix wrapper -- `tllm_linear_lite.quantize.fp4_quantize(..., backend="fouroversix")`
-- [x] **Quantize kernel v1** -- `opt_quantize_with_block_size_v1`: 16 elements/thread, 256-bit vectorized load (LDG.E.128×2), increased ILP to hide L1TEX scoreboard stalls (~7 cycles, ~40% of CPI); `invokeFP4Quantization` gains optional `kernelVersion` param (0=v0, 1=v1, default=1); FP16/BF16→FP4 path only
+- [x] **SM120 quantize dispatch** -- `kernelVersion=1` (`AUTO`) selects the native 256-bit LDG kernel or warp-specialized `TMA_GENERIC` by measured workload size; `kernelVersion=2` forces `TMA_GENERIC`, and `kernelVersion=3` selects `TMA_SM120_OPT`; FP16/BF16→FP4 with NVFP4 E4M3 scales
 - [x] **FourOverSix adaptive 4/6 in native CUDA** -- `fp4_quantize(x, scale_rule="mse"|"mae"|"abs_max")` runs streaming adaptive kernel (`opt_quantize_with_block_size_adaptive`) that fake-quants each block at r=6 and r=4, picks lower error; uses `encode_scale=1536/amax`; `scaleRule` param plumbed through C++ dispatch and PyTorch op
 - [x] End-to-end NVFP4 Linear -- `NVFP4DynamicLinear` fused quantize + GEMM `nn.Module` (tllm + fouroversix quant backends)
 - [x] FP8 block-scale quantize -- 1x128 activation scales and 128x128 weight scales

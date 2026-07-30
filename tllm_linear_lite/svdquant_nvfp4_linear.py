@@ -105,7 +105,7 @@ def _fp4_quantize_static_6(
         16,      # scaling_vector_size
         False,   # sfUseUE8M0
         swizzled,
-        1,       # kernelVersion
+        1,       # kernelVersion (AUTO production dispatch)
         _NVFP4_SCALE_RULE_STATIC_6,
     )
 
