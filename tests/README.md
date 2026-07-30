@@ -7,7 +7,8 @@ Correctness, performance benchmarks, and cross-validation for tllm_linear_lite.
 ```
 tests/
 ├── test_prologue.py        # Prologue (amax → global_scale): correctness + benchmark + tuning
-├── test_quantize.py        # FP4 quantize: correctness + performance + adaptive 4/6
+├── test_quantize.py        # FP4 quantize: correctness + performance + adaptive 4/6 + SM120 tails
+├── test_sm120_quantize_contract.py # SM120 dispatch/bounds source contracts
 ├── test_nvfp4_gemm.py      # NVFP4 GEMM: multi-backend correctness (vs nn.Linear)
 ├── test_sm121_nvfp4_gemm.py      # SM121 dispatch/config unit tests
 ├── test_sm121_runner_segments.py # SM121 scheduler/runner unit tests
@@ -119,6 +120,7 @@ FP4 (E2M1) block quantization test — correctness against a pure-PyTorch refere
 | `--repeat` | `20` | Benchmark iterations |
 | `--skip-verify` | off | Skip correctness, benchmark only |
 | `--compare-trtllm` | off | Bit-exact comparison with TensorRT-LLM |
+| `--tma-linear-tail-check` | off | Exercise versions 0-3, TMA_GENERIC linear M-tail bounds, and misaligned AUTO/adaptive input |
 | `--scale-rule` | — | Standalone adaptive 4/6 benchmark (`mse`, `mae`, `abs_max`) |
 | `--ncu` | off | NCU profiling mode (single iteration per op) |
 
@@ -133,6 +135,12 @@ python tests/test_quantize.py --shape 4096,4096 --dtype float16
 
 # Standalone adaptive 4/6 benchmark for a single rule
 python tests/test_quantize.py --scale-rule mse
+
+# Fast CPU-only contracts for the SM120 dispatch and bounds guards
+python -m unittest tests.test_sm120_quantize_contract
+
+# SM120 runtime check; memcheck verifies the explicit LINEAR TMA tail stays in bounds
+compute-sanitizer --tool memcheck python tests/test_quantize.py --tma-linear-tail-check
 
 # NCU profiling (wraps kernels in NVTX ranges)
 ncu --set full -o quantize_report python tests/test_quantize.py --ncu

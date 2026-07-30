@@ -38,6 +38,10 @@ Usage:
     # Compare with TensorRT-LLM (requires tensorrt_llm installed)
     python test_quantize.py --compare-trtllm
 
+    # Exercise the explicit TMA_GENERIC linear-layout M tail and the
+    # misaligned contiguous-input fallback. Run under compute-sanitizer.
+    compute-sanitizer --tool memcheck python test_quantize.py --tma-linear-tail-check
+
     # NCU profiling (includes adaptive kernels)
     ncu --set full -o quantize_report python test_quantize.py --ncu
 """
@@ -253,6 +257,118 @@ def quantize(
         input_tensor, act_global_scale, scaling_vector_size, False, swizzled
     )
     return act_fp4, act_sf
+
+
+def check_tma_generic_linear_tail(dtype: torch.dtype) -> bool:
+    """Exercise kernel versions 0-3 on a partial 16-row tile.
+
+    The fixed M=1025 shape forces the TMA consumers to visit 15 padded rows.
+    LINEAR scale-factor storage contains only the 1025 real rows, so this route
+    is also suitable for a focused compute-sanitizer bounds check. AUTO/LDG is
+    run on both 32-byte-aligned and naturally aligned storage-offset inputs;
+    the SM120-only optimized TMA route is checked with swizzled scale factors.
+    """
+    if torch.cuda.get_device_capability() < (10, 0):
+        print("\n[SKIP] TMA linear-tail check requires a Blackwell-class GPU")
+        return True
+
+    rows, cols = 1025, 512
+    torch.manual_seed(0)
+    storage = torch.randn(rows * cols + 1, device="cuda", dtype=dtype)
+    offset_input = storage[1:].view(rows, cols)
+    aligned_input = offset_input.clone()
+    if not offset_input.is_contiguous() or offset_input.data_ptr() % 32 == 0:
+        raise RuntimeError("tail check did not create a misaligned contiguous input")
+    if aligned_input.data_ptr() % 32 != 0:
+        raise RuntimeError("CUDA allocation for aligned control is not 32-byte aligned")
+
+    _amax, global_scale = cuda_prologue(aligned_input)
+    aligned_args = (aligned_input, global_scale, 16, False, False)
+    offset_args = (offset_input, global_scale, 16, False, False)
+
+    # AUTO uses the LDG path for LINEAR layout; version 2 forces TMA_GENERIC.
+    original_fp4, original_sf = torch.ops.tllm_linear_lite.fp4_quantize(
+        *aligned_args, 0, 0
+    )
+    ldg_fp4, ldg_sf = torch.ops.tllm_linear_lite.fp4_quantize(
+        *aligned_args, 1, 0
+    )
+    offset_fp4, offset_sf = torch.ops.tllm_linear_lite.fp4_quantize(
+        *offset_args, 1, 0
+    )
+    tma_fp4, tma_sf = torch.ops.tllm_linear_lite.fp4_quantize(
+        *aligned_args, 2, 0
+    )
+    adaptive_global_scale = 1536.0 / _amax.float()
+    adaptive_aligned_args = (
+        aligned_input, adaptive_global_scale, 16, False, False
+    )
+    adaptive_offset_args = (
+        offset_input, adaptive_global_scale, 16, False, False
+    )
+    adaptive_fp4, adaptive_sf = torch.ops.tllm_linear_lite.fp4_quantize(
+        *adaptive_aligned_args, 1, 1
+    )
+    adaptive_offset_fp4, adaptive_offset_sf = (
+        torch.ops.tllm_linear_lite.fp4_quantize(
+            *adaptive_offset_args, 1, 1
+        )
+    )
+
+    capability = torch.cuda.get_device_capability()
+    sm120_opt_match = True
+    if capability == (12, 0):
+        swizzled_args = (aligned_input, global_scale, 16, False, True)
+        swizzled_ldg_fp4, swizzled_ldg_sf = (
+            torch.ops.tllm_linear_lite.fp4_quantize(*swizzled_args, 1, 0)
+        )
+        sm120_opt_fp4, sm120_opt_sf = (
+            torch.ops.tllm_linear_lite.fp4_quantize(*swizzled_args, 3, 0)
+        )
+        sm120_opt_match = torch.equal(
+            sm120_opt_fp4, swizzled_ldg_fp4
+        ) and torch.equal(sm120_opt_sf, swizzled_ldg_sf)
+    torch.cuda.synchronize()
+
+    expected_sf_elements = rows * (cols // 16)
+    original_match = torch.equal(original_fp4, ldg_fp4) and torch.equal(
+        original_sf, ldg_sf
+    )
+    fp4_match = torch.equal(tma_fp4, ldg_fp4)
+    sf_match = torch.equal(tma_sf, ldg_sf)
+    offset_fp4_match = torch.equal(offset_fp4, ldg_fp4)
+    offset_sf_match = torch.equal(offset_sf, ldg_sf)
+    adaptive_offset_match = torch.equal(
+        adaptive_offset_fp4, adaptive_fp4
+    ) and torch.equal(adaptive_offset_sf, adaptive_sf)
+    sf_size_match = tma_sf.numel() == expected_sf_elements
+
+    print("\n" + "=" * 80)
+    print("TMA_GENERIC LINEAR Tail Check")
+    print("=" * 80)
+    print(f"Shape:             ({rows}, {cols})")
+    print(f"Aligned ptr mod32: {aligned_input.data_ptr() % 32}")
+    print(f"Offset ptr mod32:  {offset_input.data_ptr() % 32}")
+    print(f"Scale-factor size: {tma_sf.numel()} (expected {expected_sf_elements})")
+    print(f"ORIGINAL vs AUTO:  {'[PASS]' if original_match else '[FAIL]'}")
+    print(f"FP4 vs AUTO/LDG:   {'[PASS]' if fp4_match else '[FAIL]'}")
+    print(f"SF vs AUTO/LDG:    {'[PASS]' if sf_match else '[FAIL]'}")
+    print(f"Offset FP4 vs aligned: {'[PASS]' if offset_fp4_match else '[FAIL]'}")
+    print(f"Offset SF vs aligned:  {'[PASS]' if offset_sf_match else '[FAIL]'}")
+    print(f"Adaptive offset vs aligned: {'[PASS]' if adaptive_offset_match else '[FAIL]'}")
+    if capability == (12, 0):
+        print(f"SM120_OPT vs AUTO: {'[PASS]' if sm120_opt_match else '[FAIL]'}")
+
+    return (
+        original_match
+        and fp4_match
+        and sf_match
+        and offset_fp4_match
+        and offset_sf_match
+        and adaptive_offset_match
+        and sf_size_match
+        and sm120_opt_match
+    )
 
 
 def _fast_prologue(
@@ -987,6 +1103,11 @@ def main():
     parser.add_argument("--skip-verify", action="store_true", help="Skip correctness verification")
     parser.add_argument("--compare-trtllm", action="store_true", help="Compare with TensorRT-LLM")
     parser.add_argument(
+        "--tma-linear-tail-check",
+        action="store_true",
+        help="Run the explicit TMA_GENERIC LINEAR-layout partial-row-tile check",
+    )
+    parser.add_argument(
         "--scale-rule", type=str, default=None,
         choices=["mse", "mae", "abs_max"],
         help="Run adaptive 4/6 quantize with specified scale rule (standalone benchmark)"
@@ -995,6 +1116,11 @@ def main():
 
     shape = tuple(map(int, args.shape.split(",")))
     dtype = torch.bfloat16 if args.dtype == "bfloat16" else torch.float16
+
+    if args.tma_linear_tail_check:
+        if not check_tma_generic_linear_tail(dtype):
+            raise SystemExit(1)
+        return
 
     print("\n" + "=" * 80)
     print("tllm_linear_lite FP4 Quantization Test")

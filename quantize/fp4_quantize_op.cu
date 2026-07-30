@@ -26,7 +26,8 @@
  *   - Replaced FLOAT4_E2M1X2/SF_DTYPE with local constexpr
  *   - Replaced getMultiProcessorCount() with local implementation
  *   - No userbuffers support
- *   - Added kernelVersion param (0=v0 original, 1=v1 optimized 16 elems/thread)
+ *   - Added kernelVersion param (0=ORIGINAL, 1=AUTO,
+ *     2=TMA_GENERIC, 3=TMA_SM120_OPT)
  *   - Added scaleRule param (0=standard NVFP4, 1=MSE, 2=MAE, 3=ABS_MAX) for
  *     FourOverSix adaptive 4/6 block scaling
  *   - Registered as torch.ops.tllm_linear_lite.{fp4_quantize, calculate_nvfp4_global_scale}
@@ -71,7 +72,8 @@ constexpr auto SF_DTYPE = torch::ScalarType::Byte;
 /// @param sfVecSize          Scale factor vector size: 16 (NVFP4) or 32 (MXFP4)
 /// @param sfUseUE8M0         If true, use UE8M0 scale factors (MXFP4 style)
 /// @param isSfSwizzledLayout If true, scale factors in swizzled layout for CUTLASS
-/// @param kernelVersion      0=v0 (8 elems/thread), 1=v1 (16 elems/thread, better ILP, FP16/BF16 only)
+/// @param kernelVersion      0=ORIGINAL, 1=AUTO, 2=TMA_GENERIC,
+///                           3=TMA_SM120_OPT
 /// @param scaleRule           0=none (standard NVFP4), 1=MSE, 2=MAE, 3=ABS_MAX (adaptive 4/6)
 /// @return (fp4_values, scale_factors) tuple
 std::tuple<at::Tensor, at::Tensor> fp4_quantize(

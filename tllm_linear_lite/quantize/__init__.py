@@ -116,7 +116,7 @@ def fp4_quantize(
         scaling_vector_size = 16
         packed, sf = torch.ops.tllm_linear_lite.fp4_quantize(
             x, global_scale_t, scaling_vector_size, False, swizzled,
-            1,  # kernelVersion (v1 default)
+            1,  # kernelVersion (AUTO production dispatch)
             scale_rule_int,
         )
         return (packed, sf)

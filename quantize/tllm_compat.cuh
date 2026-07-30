@@ -379,6 +379,15 @@ inline int getMultiProcessorCount()
     return nSM;
 }
 
+inline int getMaxThreadsPerMultiProcessor()
+{
+    int maxThreads = 0;
+    int deviceID = 0;
+    cudaGetDevice(&deviceID);
+    cudaDeviceGetAttribute(&maxThreads, cudaDevAttrMaxThreadsPerMultiProcessor, deviceID);
+    return maxThreads;
+}
+
 } // namespace common
 
 TRTLLM_NAMESPACE_END
