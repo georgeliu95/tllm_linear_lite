@@ -8,6 +8,9 @@ dist/
 *.egg-info/
 .pytest_cache/
 *.sqlite
+*.log
+artifacts/
+logs/
 
 # RLCR loop state and generated validation output
 .humanize/
