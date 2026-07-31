@@ -32,14 +32,40 @@ After building, use the ops as:
     torch.ops.tllm_linear_lite.cublaslt_fp4_gemm(...)
 """
 
-import json
 import os
-import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 
 from setuptools import find_packages, setup
 from setuptools.command.build_py import build_py as _build_py
-from torch.utils.cpp_extension import BuildExtension, CUDAExtension, CUDA_HOME
+from torch.utils.cpp_extension import CUDA_HOME, BuildExtension, CUDAExtension
+
+from build_support.build_modes import parse_cuda_version
+
+
+@dataclass(slots=True)  # noqa: MUTABLE_OK -- BaseException mutates traceback state.
+class InvalidBuildModeError(ValueError):
+    """The requested extension build mode is unknown."""
+
+    requested: str
+
+    def __str__(self) -> str:
+        return (
+            "TLLM_LINEAR_LITE_BUILD_MODE must be one of: "
+            "auto, full, fp8_only, elementwise_only; "
+            f"got {self.requested!r}"
+        )
+
+
+class Nvfp4CudaToolkitError(RuntimeError):
+    """A full NVFP4 build was requested with an older CUDA toolkit."""
+
+    def __str__(self) -> str:
+        return (
+            "TLLM_LINEAR_LITE_BUILD_MODE=full requires CUDA Toolkit >= 13.1 "
+            "for NVFP4 sources. Use TLLM_LINEAR_LITE_BUILD_MODE=fp8_only "
+            "on CUDA 12.x Hopper systems."
+        )
 
 # ---------------------------------------------------------------------------
 # Paths
@@ -54,58 +80,7 @@ BUILD_MODE = os.environ.get(
     "auto",
 ).strip().lower()
 if BUILD_MODE not in {"auto", "full", "fp8_only", "elementwise_only"}:
-    raise ValueError(
-        "TLLM_LINEAR_LITE_BUILD_MODE must be one of: "
-        "auto, full, fp8_only, elementwise_only"
-    )
-
-
-def _parse_cuda_version() -> tuple[int, int] | None:
-    """Return CUDA toolkit major/minor from CUDA_HOME files when available."""
-    cuda_home_str = CUDA_HOME or os.environ.get("CUDA_HOME")
-    if not cuda_home_str:
-        return None
-    cuda_home = Path(cuda_home_str)
-
-    version_json = cuda_home / "version.json"
-    if version_json.exists():
-        try:
-            data = json.loads(version_json.read_text(encoding="utf-8"))
-            version = data.get("cuda", {}).get("version") or data.get("cuda", {}).get("name", "")
-            parts = str(version).split(".")
-            return int(parts[0]), int(parts[1])
-        except (OSError, ValueError, KeyError, IndexError, json.JSONDecodeError):
-            pass
-
-    version_txt = cuda_home / "version.txt"
-    if version_txt.exists():
-        try:
-            text = version_txt.read_text(encoding="utf-8")
-            for token in text.replace(",", " ").split():
-                if token.count(".") >= 1 and token[0].isdigit():
-                    parts = token.split(".")
-                    return int(parts[0]), int(parts[1])
-        except (OSError, ValueError, IndexError):
-            pass
-
-    nvcc = cuda_home / "bin" / "nvcc"
-    if nvcc.exists():
-        try:
-            text = subprocess.check_output(
-                [str(nvcc), "--version"],
-                encoding="utf-8",
-                stderr=subprocess.STDOUT,
-            )
-            for line in text.splitlines():
-                if "release " not in line:
-                    continue
-                release = line.split("release ", 1)[1].split(",", 1)[0]
-                parts = release.split(".")
-                return int(parts[0]), int(parts[1])
-        except (OSError, subprocess.SubprocessError, ValueError, IndexError):
-            pass
-
-    return None
+    raise InvalidBuildModeError(requested=BUILD_MODE)
 
 
 def _enable_fp4_sources() -> bool:
@@ -113,15 +88,11 @@ def _enable_fp4_sources() -> bool:
     if BUILD_MODE in {"fp8_only", "elementwise_only"}:
         return False
 
-    cuda_version = _parse_cuda_version()
+    cuda_version = parse_cuda_version(CUDA_HOME or os.environ.get("CUDA_HOME"))
     cuda_supports_fp4 = cuda_version is not None and cuda_version >= (13, 1)
     if BUILD_MODE == "full":
         if not cuda_supports_fp4:
-            raise RuntimeError(
-                "TLLM_LINEAR_LITE_BUILD_MODE=full requires CUDA Toolkit >= 13.1 "
-                "for NVFP4 sources. Use TLLM_LINEAR_LITE_BUILD_MODE=fp8_only "
-                "on CUDA 12.x Hopper systems."
-            )
+            raise Nvfp4CudaToolkitError()
         return True
 
     return cuda_supports_fp4
@@ -159,7 +130,7 @@ fp4_sources = [
 enable_fp4 = _enable_fp4_sources()
 
 # ---------------------------------------------------------------------------
-# trtllm_gen Blackwell FP8 backend (opt-in, OFF by default)
+# trtllm_gen Blackwell GEMM backends (opt-in, OFF by default)
 # ---------------------------------------------------------------------------
 # Host-C++ TrtllmGenGemmRunner + generated export interface + INCBIN-embedded
 # cubins. Build-gated via TLLM_LINEAR_LITE_ENABLE_TRTLLM_GEN so non-Blackwell /
@@ -185,6 +156,11 @@ if enable_trtllm_gen:
     )
     trtllm_gen_sources = [
         str(GEMM_DIR / "trtllm_gen_fp8_blockscale_gemm_op.cpp"),
+        *(
+            [str(GEMM_DIR / "trtllm_gen_fp4_gemm_op.cpp")]
+            if enable_fp4
+            else []
+        ),
         str(_TRTLLM_GEN_DIR / "KernelRunner.cpp"),
         _aggregator_cpp,
     ]
@@ -387,5 +363,7 @@ setup(
             "cuda-core",
             "apache-tvm-ffi==0.1.12",
         ],
+        "flashinfer": ["flashinfer-python>=0.6.15"],
+        "trtllm_gen": ["zstandard>=0.22"],
     },
 )

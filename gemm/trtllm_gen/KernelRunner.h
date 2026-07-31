@@ -21,6 +21,7 @@
 
 #include "trtllmGen_gemm_export/trtllm/gen/DtypeDecl.h"
 #include <optional>
+#include <vector>
 
 TRTLLM_NAMESPACE_BEGIN
 
@@ -43,7 +44,7 @@ public:
 
     [[nodiscard]] size_t getWorkspaceSizeInBytes(int32_t m, int32_t n, int32_t k);
 
-    void run(int32_t m, int32_t n, int32_t k, void const* a, float const* aScale, void const* b, float const* bScale,
+    void run(int32_t m, int32_t n, int32_t k, void const* a, void const* aScale, void const* b, void const* bScale,
         void* c, float* cScale, float* cScalePtr, void* workspace, CUstream stream, int device);
 
     void run(int32_t m, int32_t n, int32_t k, void const* a, void const* b, void* c, float* cScale, void* workspace,

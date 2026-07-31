@@ -1,3 +1,4 @@
+# noqa: SIZE_OK -- standalone GPU correctness/performance diagnostic harness.
 # Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -43,16 +44,16 @@ Usage:
     python tests/test_nvfp4_gemm.py --compare-trtllm
 """
 
-import math
-import torch
-import torch.nn as nn
 import argparse
-from typing import List, Dict, Any
+import math
+from typing import Any, TypedDict
+
+import torch
+from torch import nn
 
 import tllm_linear_lite  # noqa: F401
-from tllm_linear_lite.nvfp4_gemm import nvfp4_gemm
 from tllm_linear_lite.cutedsl import IS_CUTLASS_DSL_AVAILABLE
-
+from tllm_linear_lite.nvfp4_gemm import nvfp4_gemm
 
 # ============================================================================
 # Test shapes (typical LLM inference shapes)
@@ -72,6 +73,21 @@ DEFAULT_SHAPES = [
 ]
 
 
+class Nvfp4LinearTestData(TypedDict):
+    """Quantized operands and their dense reference for one GEMM case."""
+
+    linear: nn.Linear
+    input: torch.Tensor
+    act_fp4: torch.Tensor
+    act_fp4_lin: torch.Tensor
+    act_sf: torch.Tensor
+    act_sf_lin: torch.Tensor
+    weight_fp4: torch.Tensor
+    weight_sf: torch.Tensor
+    alpha: torch.Tensor
+    bias: torch.Tensor | None
+
+
 # ============================================================================
 # Test data generation
 # ============================================================================
@@ -83,7 +99,7 @@ def create_nvfp4_linear_test_data(
     k: int,
     dtype: torch.dtype = torch.bfloat16,
     use_bias: bool = True,
-) -> dict:
+) -> Nvfp4LinearTestData:
     """Create test data that mirrors nn.Linear usage.
 
     Creates an nn.Linear(k, n, bias=use_bias) as the reference, then
@@ -166,7 +182,7 @@ def run_nvfp4_gemm(data: dict, backend: str, output_dtype: torch.dtype) -> torch
 
 def check_correctness(
     m: int, n: int, k: int, dtype: torch.dtype, backend: str, use_bias: bool,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Check correctness for a single (shape, backend, bias) combo.
 
     Returns a dict with metrics (for the summary table).
@@ -188,7 +204,7 @@ def check_correctness(
 
     try:
         gemm_output = run_nvfp4_gemm(data, backend, dtype).float()
-    except Exception as e:
+    except (ImportError, RuntimeError, ValueError) as e:
         result["status"] = f"ERROR: {e}"
         return result
 
@@ -211,7 +227,7 @@ def check_correctness(
     assert_close_pass = True
     try:
         torch.testing.assert_close(gemm_output, ref_output, atol=atol, rtol=rtol)
-    except Exception:
+    except AssertionError:
         assert_close_pass = False
 
     # 2. Cosine similarity > 0.9
@@ -247,14 +263,14 @@ def _colorize_status(status: str) -> str:
     return status
 
 
-def print_summary_table(results: List[Dict[str, Any]]):
+def print_summary_table(results: list[dict[str, Any]]):
     """Print a summary table of all test results.
 
     Uses pandas if available, otherwise falls back to plain text.
     Status column is first, colored green (PASS) / red (FAIL) / yellow (WARN).
     """
     try:
-        import pandas as pd
+        import pandas as pd  # noqa: PANDAS_OK -- optional CLI report.
         df = pd.DataFrame(results)
         df["shape"] = df.apply(lambda r: f"({r['M']},{r['N']},{r['K']})", axis=1)
 
@@ -308,9 +324,9 @@ BENCHMARK_SHAPES = [
 
 
 def benchmark_gemm(
-    shapes: List[tuple],
+    shapes: list[tuple],
     dtype: torch.dtype = torch.bfloat16,
-    backends: List[str] | None = None,
+    backends: list[str] | None = None,
     warmup: int = 5,
     repeat: int = 20,
 ):
@@ -334,7 +350,7 @@ def benchmark_gemm(
     print(f"Warmup:  {warmup}, Repeat: {repeat}")
     print(f"Shapes:  {len(shapes)}")
 
-    rows: List[Dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
 
     for m, n, k in shapes:
         flops = 2.0 * m * n * k
@@ -422,7 +438,7 @@ def benchmark_gemm(
                     "tflops": tflops,
                     "speedup": speedup,
                 })
-            except Exception as e:
+            except (ImportError, RuntimeError, ValueError) as e:
                 rows.append({
                     "shape": f"({m},{n},{k})",
                     "M": m, "N": n, "K": k,
@@ -466,7 +482,17 @@ def main():
     parser.add_argument("--dtype", type=str, default="bfloat16",
                         choices=["float16", "bfloat16"])
     parser.add_argument("--backend", type=str, default="all",
-                        choices=["all", "cutedsl", "cutlass", "cublaslt", "cuda_core", "auto"])
+                        choices=[
+                            "all",
+                            "cutedsl",
+                            "cutlass",
+                            "cublaslt",
+                            "cuda_core",
+                            "heuristic",
+                            "autotune",
+                            "trtllm_gen",
+                            "flashinfer",
+                        ])
     parser.add_argument("--no-bias", action="store_true", help="Skip bias tests")
     parser.add_argument("--skip-verify", action="store_true", help="Skip correctness, run benchmark only")
     parser.add_argument("--skip-benchmark", action="store_true", help="Skip benchmark, run correctness only")
@@ -492,7 +518,7 @@ def main():
         print(f"\nBias:   {['no-bias', 'with-bias'] if len(bias_modes) == 2 else ['no-bias']}")
         print(f"Shapes: {len(DEFAULT_SHAPES)} configurations")
 
-        all_results: List[Dict[str, Any]] = []
+        all_results: list[dict[str, Any]] = []
 
         for m, n, k in DEFAULT_SHAPES:
             if args.backend == "all":

@@ -12,48 +12,60 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""
-nvfp4_gemm.py - Unified NVFP4 GEMM dispatch for tllm_linear_lite.
+"""Unified dispatch for built-in, optional, and empirically tuned NVFP4 GEMMs."""
 
-Dispatches FP4 GEMM to the best available backend based on problem shape:
-  - cutlass:   Best performance, CUTLASS 3.x templates. Requires K%32==0, N%32==0, SWIZZLED scales.
-  - cuda_core: Small M (M <= 16), optimized for decode phase. Requires LINEAR scale_a.
-  - cublaslt:  All shapes fallback, uses cuBLASLt BlockScaleGemm API. Requires SWIZZLED scales.
-  - cutedsl:   CuTe DSL kernels on Blackwell, bfloat16 output.
+from typing import Final, Literal
 
-Usage:
-    from tllm_linear_lite.nvfp4_gemm import nvfp4_gemm
-
-    output = nvfp4_gemm(
-        act_fp4, weight_fp4,
-        act_sf, weight_sf,
-        alpha,
-        output_dtype=torch.bfloat16,
-        backend="auto",
-    )
-"""
-
-from functools import lru_cache
 import torch
-from typing import Final, Optional
 
 import tllm_linear_lite  # noqa: F401 - loads _C.so, registers ops
+import tllm_linear_lite.nvfp4_cutedsl_runtime as _cutedsl_runtime
 from tllm_linear_lite.cutedsl import IS_CUTLASS_DSL_AVAILABLE
+from tllm_linear_lite.flashinfer_gemm import flashinfer_nvfp4_gemm
+from tllm_linear_lite.gemm_types import Nvfp4GemmOperands, Nvfp4GemmShape
+from tllm_linear_lite.nvfp4_autotune import (
+    Nvfp4AutotuneBackend,
+    Nvfp4AutotuneKey,
+    autotune_nvfp4_backend,
+    nvfp4_autotune_output_dtype,
+)
+from tllm_linear_lite.nvfp4_gemm_errors import (
+    Nvfp4BackendConstraintError,
+    Nvfp4BackendSelectionError,
+    Nvfp4OutputDtypeError,
+)
+from tllm_linear_lite.trtllm_gen_gemm import trtllm_gen_nvfp4_gemm
 
+Nvfp4CuteDslRequest = _cutedsl_runtime.Nvfp4CuteDslRequest
+_get_sm_version = _cutedsl_runtime.get_sm_version
+_is_blackwell_sm = _cutedsl_runtime.is_blackwell_sm
+_run_cutedsl = _cutedsl_runtime.run_cutedsl
 
 # Maximum M for cuda_core backend
-_CUDA_CORE_MAX_M = 16
+_CUDA_CORE_MAX_M: Final = 16
 
-# CuTe DSL is forceable on SM120, but automatic dispatch stays disabled until
-# that architecture has its own full-shape no-regression matrix.
-_CUTEDSL_AUTO_SMS: Final[frozenset[int]] = frozenset({100, 103, 121})
+Nvfp4GemmBackend = Literal[
+    "heuristic",
+    "autotune",
+    "cutedsl",
+    "cutlass",
+    "cublaslt",
+    "cuda_core",
+    "trtllm_gen",
+    "flashinfer",
+]
 
-# Available backends (order = preference for "auto" mode)
-_BACKENDS = ["cutedsl", "cutlass", "cublaslt", "cuda_core"]
-
-# Lazy-initialized CuTe DSL runtimes, isolated by CUDA device and architecture.
-_cutedsl_runners: dict[tuple[int, int], object] = {}
-_cutedsl_tuners: dict[tuple[int, int], object] = {}
+# The static heuristic never chooses the optional external backends.
+_BACKENDS: Final[tuple[Nvfp4GemmBackend, ...]] = (
+    "heuristic",
+    "autotune",
+    "cutedsl",
+    "cutlass",
+    "cublaslt",
+    "cuda_core",
+    "trtllm_gen",
+    "flashinfer",
+)
 
 
 def nvfp4_gemm(
@@ -62,42 +74,24 @@ def nvfp4_gemm(
     act_sf: torch.Tensor,
     weight_sf: torch.Tensor,
     alpha: torch.Tensor,
-    output_dtype: Optional[torch.dtype] = None,
-    bias: Optional[torch.Tensor] = None,
-    backend: str = "auto",
+    output_dtype: torch.dtype | None = None,
+    bias: torch.Tensor | None = None,
+    backend: Nvfp4GemmBackend = "heuristic",
 ) -> torch.Tensor:
-    """Unified NVFP4 GEMM dispatch.
+    """Compute ``alpha * (act_fp4 @ weight_fp4.T) + bias``.
 
-    Computes: output[M, N] = alpha * (act_fp4[M, K] @ weight_fp4[N, K]^T) + bias
-    with per-16-element FP8 E4M3 block scale factors.
-
-    Args:
-        act_fp4:      Activation FP4 packed [M, K/2] (uint8)
-        weight_fp4:   Weight FP4 packed [N, K/2] (uint8)
-        act_sf:       Activation scale factors (FP8 E4M3 as uint8)
-                      - SWIZZLED layout for cublaslt/cutlass
-                      - LINEAR layout for cuda_core
-        weight_sf:    Weight scale factors (FP8 E4M3 as uint8, SWIZZLED layout)
-        alpha:        Global scale [1] float32 tensor (device)
-        output_dtype: Output dtype (default: bfloat16). Supports fp16, bf16, fp32.
-        bias:         Optional bias [N] tensor. Fused in cuBLASLt epilogue; for other
-                      backends, added post-GEMM (output += bias).
-        backend:      Backend selection:
-                      - "auto": auto-select (cutedsl if available on Blackwell, cuda_core for M<=16,
-                        cutlass for K%32==0 & N%32==0, else cublaslt)
-                      - "cutedsl": force the CuTe DSL implementation
-                        (SM100/103/120/121,
-                        bf16 only, K%32==0)
-                      - "cutlass": force CUTLASS (requires K%32==0, N%32==0)
-                      - "cublaslt": force cuBLASLt
-                      - "cuda_core": force CUDA core (M must be <= 16)
-
-    Returns:
-        Output tensor [M, N] in the specified dtype.
-
-    Raises:
-        ValueError: If backend is invalid or constraints not met.
+    ``heuristic`` uses the built-in zero-benchmark policy. ``autotune``
+    benchmarks compatible SWIZZLED-scale backends once per problem key.
+    Concrete backend names force that backend. ``cuda_core`` alone expects a
+    LINEAR activation scale layout.
     """
+    if backend not in _BACKENDS:
+        raise Nvfp4BackendSelectionError(
+            backend=backend,
+            available=_BACKENDS,
+        )
+    selected_backend = backend
+
     if output_dtype is None:
         output_dtype = torch.bfloat16
 
@@ -107,11 +101,12 @@ def nvfp4_gemm(
         torch.float32: torch.float32,
     }.get(output_dtype)
     if out_scalar_type is None:
-        raise ValueError(f"Unsupported output_dtype: {output_dtype}")
+        raise Nvfp4OutputDtypeError(output_dtype)
 
     M = act_fp4.shape[0]
     N = weight_fp4.shape[0]
     K = act_fp4.shape[1] * 2
+    shape = Nvfp4GemmShape(m=M, n=N, k=K)
     sm_version = _get_sm_version() if IS_CUTLASS_DSL_AVAILABLE else None
 
     # Check cutedsl eligibility
@@ -123,47 +118,92 @@ def nvfp4_gemm(
     )
 
     # Backend selection
-    if backend == "auto":
+    if selected_backend == "heuristic":
         if M <= _CUDA_CORE_MAX_M and N % 2 == 0 and K % 16 == 0:
-            backend = "cuda_core"
+            selected_backend = "cuda_core"
         elif _cutedsl_eligible and _is_blackwell_sm(sm_version):
-            backend = "cutedsl"
+            selected_backend = "cutedsl"
         elif K % 32 == 0 and N % 32 == 0:
-            backend = "cutlass"
+            selected_backend = "cutlass"
         else:
-            backend = "cublaslt"
+            selected_backend = "cublaslt"
 
-    if backend == "cutedsl":
+    if selected_backend == "autotune":
+        resolved_sm = _get_sm_version() if sm_version is None else sm_version
+        key = Nvfp4AutotuneKey(
+            device_index=torch.cuda.current_device(),
+            sm_version=resolved_sm,
+            shape=shape,
+            output_dtype=nvfp4_autotune_output_dtype(out_scalar_type),
+            has_bias=bias is not None,
+            cutedsl_available=IS_CUTLASS_DSL_AVAILABLE,
+        )
+
+        def run_candidate(
+            candidate_backend: Nvfp4AutotuneBackend,
+        ) -> torch.Tensor:
+            return nvfp4_gemm(
+                act_fp4,
+                weight_fp4,
+                act_sf,
+                weight_sf,
+                alpha,
+                output_dtype=out_scalar_type,
+                bias=bias,
+                backend=candidate_backend,
+            )
+
+        selection = autotune_nvfp4_backend(key, run_candidate)
+        return run_candidate(selection.backend)
+
+    if selected_backend == "cutedsl":
         if not IS_CUTLASS_DSL_AVAILABLE:
-            raise ValueError(
-                "cutedsl backend requires nvidia-cutlass-dsl. "
-                "Install with: pip install 'nvidia-cutlass-dsl[cu13]>=4.6.1' "
-                "cuda-core apache-tvm-ffi==0.1.12"
+            raise Nvfp4BackendConstraintError(
+                backend="cutedsl",
+                detail=(
+                    "cutedsl backend requires nvidia-cutlass-dsl. "
+                    "Install with: pip install "
+                    "'nvidia-cutlass-dsl[cu13]>=4.6.1' "
+                    "cuda-core apache-tvm-ffi==0.1.12"
+                ),
             )
         if not _cutedsl_eligible:
-            raise ValueError(
-                "cutedsl backend requires SM100/103/120/121, bfloat16 output, "
-                f"and K%32==0; got SM{sm_version}, output={output_dtype}, K={K}"
+            raise Nvfp4BackendConstraintError(
+                backend="cutedsl",
+                detail=(
+                    "cutedsl backend requires SM100/103/120/121, "
+                    f"bfloat16 output, and K%32==0; got SM{sm_version}, "
+                    f"output={output_dtype}, K={K}"
+                ),
             )
+        resolved_cutedsl_sm = (
+            _get_sm_version() if sm_version is None else sm_version
+        )
         out = _run_cutedsl(
-            act_fp4,
-            weight_fp4,
-            act_sf,
-            weight_sf,
-            alpha,
-            M,
-            N,
-            K,
-            sm_version,
+            Nvfp4CuteDslRequest(
+                operands=Nvfp4GemmOperands(
+                    act_fp4=act_fp4,
+                    weight_fp4=weight_fp4,
+                    act_sf=act_sf,
+                    weight_sf=weight_sf,
+                    alpha=alpha,
+                ),
+                shape=shape,
+                sm_version=resolved_cutedsl_sm,
+            ),
         )
         if bias is not None:
             out = out + bias  # post-GEMM bias (no epilogue fusion for cutedsl yet)
         return out
 
-    elif backend == "cutlass":
+    elif selected_backend == "cutlass":
         if K % 32 != 0 or N % 32 != 0:
-            raise ValueError(
-                f"cutlass backend requires K%32==0 and N%32==0, got K={K}, N={N}"
+            raise Nvfp4BackendConstraintError(
+                backend="cutlass",
+                detail=(
+                    "cutlass backend requires K%32==0 and N%32==0, "
+                    f"got K={K}, N={N}"
+                ),
             )
         # CUTLASS expects SWIZZLED layout for both scale factors
         out = torch.ops.tllm_linear_lite.cutlass_fp4_gemm(
@@ -174,10 +214,14 @@ def nvfp4_gemm(
             out = out + bias  # post-GEMM bias (no epilogue fusion for cutlass yet)
         return out
 
-    elif backend == "cuda_core":
+    elif selected_backend == "cuda_core":
         if M > _CUDA_CORE_MAX_M:
-            raise ValueError(
-                f"cuda_core backend requires M <= {_CUDA_CORE_MAX_M}, got M={M}"
+            raise Nvfp4BackendConstraintError(
+                backend="cuda_core",
+                detail=(
+                    f"cuda_core backend requires M <= {_CUDA_CORE_MAX_M}, "
+                    f"got M={M}"
+                ),
             )
         # cuda_core expects LINEAR layout for act_sf
         out = torch.ops.tllm_linear_lite.cuda_core_nvfp4_gemm(
@@ -188,7 +232,7 @@ def nvfp4_gemm(
             out = out + bias  # post-GEMM bias (no epilogue fusion for cuda_core)
         return out
 
-    elif backend == "cublaslt":
+    elif selected_backend == "cublaslt":
         # cuBLASLt expects SWIZZLED layout for both scale factors
         # Bias is fused in cuBLASLt epilogue when provided
         return torch.ops.tllm_linear_lite.cublaslt_fp4_gemm(
@@ -197,83 +241,34 @@ def nvfp4_gemm(
             out_scalar_type,
         )
 
+    elif selected_backend == "trtllm_gen":
+        return trtllm_gen_nvfp4_gemm(
+            Nvfp4GemmOperands(
+                act_fp4=act_fp4,
+                weight_fp4=weight_fp4,
+                act_sf=act_sf,
+                weight_sf=weight_sf,
+                alpha=alpha,
+            ),
+            out_scalar_type,
+            bias,
+        )
+
+    elif selected_backend == "flashinfer":
+        return flashinfer_nvfp4_gemm(
+            Nvfp4GemmOperands(
+                act_fp4=act_fp4,
+                weight_fp4=weight_fp4,
+                act_sf=act_sf,
+                weight_sf=weight_sf,
+                alpha=alpha,
+            ),
+            out_scalar_type,
+            bias,
+        )
+
     else:
-        raise ValueError(
-            f"Unknown backend '{backend}'. Available: {_BACKENDS + ['auto']}"
+        raise Nvfp4BackendSelectionError(
+            backend=selected_backend,
+            available=_BACKENDS,
         )
-
-
-# ============================================================================
-# CuTe DSL helpers
-# ============================================================================
-
-def _get_sm_version() -> int:
-    """Return CUDA compute capability as ``major * 10 + minor``."""
-    return _get_device_sm_version(torch.cuda.current_device())
-
-
-@lru_cache(maxsize=None)
-def _get_device_sm_version(device: int) -> int:
-    """Cache immutable device capability outside the hot dispatch path."""
-    props = torch.cuda.get_device_properties(device)
-    return props.major * 10 + props.minor
-
-
-def _is_blackwell_sm(sm_version: int | None = None) -> bool:
-    """Return whether an SM target is enabled for automatic CuTe DSL dispatch."""
-    resolved_sm = _get_sm_version() if sm_version is None else sm_version
-    return resolved_sm in _CUTEDSL_AUTO_SMS
-
-
-def _run_cutedsl(
-    act_fp4: torch.Tensor,
-    weight_fp4: torch.Tensor,
-    act_sf: torch.Tensor,
-    weight_sf: torch.Tensor,
-    alpha: torch.Tensor,
-    M: int, N: int, K: int,
-    sm_version: int | None = None,
-) -> torch.Tensor:
-    """Run NVFP4 GEMM via CuTe DSL."""
-    if sm_version is None:
-        sm_version = _get_sm_version()
-    runtime_key = (torch.cuda.current_device(), sm_version)
-    runner = _cutedsl_runners.get(runtime_key)
-    tuner = _cutedsl_tuners.get(runtime_key)
-
-    if runner is None or tuner is None:
-        from tllm_linear_lite.cutedsl.tuner import SimpleTuner
-
-        if sm_version in (120, 121):
-            from tllm_linear_lite.cutedsl.sm121_runner import Sm121NVFP4Runner
-
-            runner = Sm121NVFP4Runner(output_dtype=torch.bfloat16)
-        else:
-            from tllm_linear_lite.cutedsl.runner import CuteDSLNVFP4Runner
-
-            runner = CuteDSLNVFP4Runner(output_dtype=torch.bfloat16)
-        tuner = SimpleTuner(warmup=3, repeat=5)
-        _cutedsl_runners[runtime_key] = runner
-        _cutedsl_tuners[runtime_key] = tuner
-
-    if sm_version == 121:
-        return runner.run(
-            act_fp4,
-            weight_fp4,
-            act_sf,
-            weight_sf,
-            alpha,
-        )
-
-    # Get valid tactics for this shape
-    tactics = runner.get_valid_tactics(M, N, K)
-    if not tactics:
-        raise ValueError(f"No valid CuTe DSL tactic for shape {(M, N, K)}")
-
-    # Auto-tune: pick the best tactic for this shape
-    def run_fn(tactic):
-        return runner.run(act_fp4, weight_fp4, act_sf, weight_sf, alpha, tactic)
-
-    best_tactic = tuner.choose_best((M, N, K), tactics, run_fn)
-
-    return runner.run(act_fp4, weight_fp4, act_sf, weight_sf, alpha, best_tactic)

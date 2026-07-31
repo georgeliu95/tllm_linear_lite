@@ -103,8 +103,8 @@ size_t TrtllmGenGemmRunner::getWorkspaceSizeInBytes(int32_t m, int32_t n, int32_
     return gemm.getWorkspaceSizeInBytes(config, gemmData);
 }
 
-void TrtllmGenGemmRunner::run(int32_t m, int32_t n, int32_t k, void const* a, float const* aScale, void const* b,
-    float const* bScale, void* c, float* cScale, float* cScalePtr, void* workspace, CUstream stream, int device)
+void TrtllmGenGemmRunner::run(int32_t m, int32_t n, int32_t k, void const* a, void const* aScale, void const* b,
+    void const* bScale, void* c, float* cScale, float* cScalePtr, void* workspace, CUstream stream, int device)
 {
     auto gemm = GemmInterface();
 

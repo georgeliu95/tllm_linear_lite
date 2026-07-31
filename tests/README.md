@@ -15,6 +15,14 @@ tests/
 ├── test_sm121_version_lock.py    # SM121 benchmark evidence-lock unit tests
 ├── benchmark_sm121_nvfp4_matrix.py # 55-shape CUDA-event matrix
 ├── profile_sm121_nvfp4_matrix_nsys.py # NVTX/Nsys matrix driver
+├── test_nvfp4_backend_contracts.py # TRTLLMGen dispatcher/adapter contracts
+├── test_nvfp4_autotune.py # CPU-only candidate/cache/failure contracts
+├── test_nvfp4_autotune_gpu.py # Blackwell empirical-selection integration
+├── test_nvfp4_blackwell_trtllm_gen.py # TRTLLMGen SM100/103 GPU integration
+├── test_flashinfer_backend_contracts.py # FlashInfer dispatcher/adapter contracts
+├── test_nvfp4_flashinfer.py # FlashInfer GPU integration
+├── test_nvfp4_linear_backend_policy.py # DynamicLinear backend policy
+├── test_nvfp4_linear_quantization_policy.py # DynamicLinear quantization policy
 ├── test_nvfp4_linear.py    # NVFP4DynamicLinear: end-to-end correctness
 ├── test_fp8_blockscale_quantize.py  # FP8 1x128 / 128x128 quantize correctness
 ├── test_fp8_blockscale_gemm.py      # FP8 block-scale GEMM + auto dispatch policy
@@ -29,6 +37,9 @@ tests/
 - `tllm_linear_lite` installed (`pip install -e .`)
 - Optional: `nvidia-cutlass-dsl[cu13]>=4.6.1`, `cuda-core`, and
   `apache-tvm-ffi==0.1.12` for CuTe DSL; `nvtx==0.2.15` for the Nsys driver
+- Optional: `flashinfer-python>=0.6.15` for FlashInfer NVFP4 integration
+- Optional: an opt-in build with `TLLM_LINEAR_LITE_ENABLE_TRTLLM_GEN=1`
+  for TRTLLMGen integration
 - Optional: `fouroversix` (for cross-validation, see `test_fouroversix/README.md`)
 - Optional: `tensorrt_llm` (for `--compare-trtllm`)
 
@@ -242,7 +253,7 @@ NVFP4 GEMM correctness test — compares each backend against `torch.nn.Linear` 
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--dtype` | `bfloat16` | `float16` or `bfloat16` |
-| `--backend` | `all` | `all`, `cutedsl`, `cutlass`, `cublaslt`, `cuda_core`, `auto` |
+| `--backend` | `all` | `all`, `heuristic`, `autotune`, `cutedsl`, `cutlass`, `cublaslt`, `cuda_core`, `trtllm_gen`, `flashinfer` |
 | `--no-bias` | off | Skip bias tests |
 | `--compare-trtllm` | off | Cross-validate with TensorRT-LLM |
 
@@ -264,6 +275,37 @@ Per-shape, per-backend results with cosine similarity and mean/max absolute erro
 ```
 
 Followed by a summary table (pandas DataFrame) of all results.
+
+---
+
+## Optional NVFP4 backend tests
+
+The contract suites run without a GPU and lock explicit dispatch, operand
+layout, dtype rejection, missing-dependency errors, bias handling, and
+`NVFP4DynamicLinear` backend policy:
+
+```bash
+python -m unittest \
+  tests.test_nvfp4_autotune \
+  tests.test_nvfp4_backend_contracts \
+  tests.test_flashinfer_backend_contracts \
+  tests.test_nvfp4_linear_backend_policy \
+  tests.test_nvfp4_linear_quantization_policy
+```
+
+The hardware-gated suites compare the optional backends with CUTLASS:
+
+```bash
+python -m pytest -q \
+  tests/test_nvfp4_autotune_gpu.py \
+  tests/test_nvfp4_blackwell_trtllm_gen.py \
+  tests/test_nvfp4_flashinfer.py
+```
+
+The autotune integration verifies first-use selection, cache reuse, and
+`NVFP4DynamicLinear` on Blackwell. TRTLLMGen requires SM100/103 and a gate-on
+full build. FlashInfer requires its optional package, K%32==0, and a supported
+NVFP4 GPU; unsupported environments skip the integration tests.
 
 ---
 
@@ -318,7 +360,7 @@ End-to-end correctness and benchmark for `NVFP4DynamicLinear` — the `nn.Module
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--dtype` | `bfloat16` | `float16` or `bfloat16` |
-| `--gemm-backend` | `auto` | `auto`, `cutlass`, `cublaslt`, `cutedsl` |
+| `--gemm-backend` | `heuristic` | `heuristic`, `autotune`, `cutlass`, `cublaslt`, `cutedsl`, `trtllm_gen`, `flashinfer` |
 | `--quant-backend` | `all` | `tllm`, `fouroversix`, `all` |
 | `--no-bias` | off | Skip bias tests |
 | `--skip-verify` | off | Skip correctness, benchmark only |
@@ -334,7 +376,7 @@ End-to-end correctness and benchmark for `NVFP4DynamicLinear` — the `nn.Module
 | N-D input | 3-D input `(B, S, K)` propagation |
 | state_dict round-trip | Save → load → output bit-exact |
 | Zero input | Numerical stability with all-zero activations |
-| Auto backend | `auto` must not select `cuda_core` (module uses SWIZZLED layout) |
+| Heuristic backend | `heuristic` must not select `cuda_core` (module uses SWIZZLED layout) |
 | fouroversix | `quant_backend="fouroversix"` correctness (when `--quant-backend all`) |
 
 ### Examples

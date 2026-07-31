@@ -1,3 +1,4 @@
+# noqa: SIZE_OK -- standalone GPU correctness/performance diagnostic harness.
 # Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -21,7 +22,7 @@ Tests the NVFP4DynamicLinear module against nn.Linear as reference, covering:
   - N-D (3-D) input compatibility
   - state_dict save/load round-trip
   - Zero / near-zero activation input (numerical stability)
-  - Module-level GEMM backend resolution (auto must not pick cuda_core)
+  - Module-level GEMM backend resolution (heuristic excludes cuda_core)
   - fouroversix quant_backend (when available)
 
 Results are collected into a summary table matching test_nvfp4_gemm.py style.
@@ -40,20 +41,20 @@ Usage:
     python tests/test_nvfp4_linear.py --quant-backend all
 """
 
-import math
-import tempfile
-import os
 import argparse
-from typing import List, Dict, Any
+import math
+import os
+import tempfile
+from functools import partial
+from typing import Any
 
 import torch
-import torch.nn as nn
+from torch import nn
 
 import tllm_linear_lite  # noqa: F401
-from tllm_linear_lite.nvfp4_linear import NVFP4DynamicLinear
 from tllm_linear_lite.cutedsl import IS_CUTLASS_DSL_AVAILABLE
+from tllm_linear_lite.nvfp4_linear import NVFP4DynamicLinear
 from tllm_linear_lite.quantize import FOUROVERSIX_AVAILABLE
-
 
 # ============================================================================
 # Test shapes
@@ -78,11 +79,11 @@ def check_correctness(
     m: int, n: int, k: int,
     dtype: torch.dtype,
     use_bias: bool,
-    gemm_backend: str = "auto",
+    gemm_backend: str = "heuristic",
     quant_backend: str = "tllm",
     scale_rule: str = "static_6",
-    quant_config: object = None,
-) -> Dict[str, Any]:
+    quant_config: object = None,  # noqa: OBJECT_OK -- optional package config.
+) -> dict[str, Any]:
     """Check NVFP4DynamicLinear output against nn.Linear reference.
 
     Args:
@@ -103,7 +104,7 @@ def check_correctness(
     x = torch.randn(m, k, device="cuda", dtype=dtype)
 
     quant_label = quant_backend if scale_rule == "static_6" else f"{quant_backend}/{scale_rule}"
-    result: Dict[str, Any] = {
+    result: dict[str, Any] = {
         "M": m, "N": n, "K": k,
         "gemm": gemm_backend, "quant": quant_label,
         "bias": "yes" if use_bias else "no",
@@ -120,7 +121,7 @@ def check_correctness(
             scale_rule=scale_rule,
             quant_config=quant_config,
         )
-    except Exception as e:
+    except (ImportError, RuntimeError, ValueError) as e:
         result["status"] = f"ERROR(init): {e}"
         return result
 
@@ -130,7 +131,7 @@ def check_correctness(
     try:
         with torch.no_grad():
             nvfp4_output = nvfp4(x).float()
-    except Exception as e:
+    except (ImportError, RuntimeError, ValueError) as e:
         result["status"] = f"ERROR(fwd): {e}"
         return result
 
@@ -151,7 +152,7 @@ def check_correctness(
     assert_close_pass = True
     try:
         torch.testing.assert_close(nvfp4_output, ref_output, atol=atol, rtol=rtol)
-    except Exception:
+    except AssertionError:
         assert_close_pass = False
 
     cos_pass = cosine_sim > 0.9
@@ -170,7 +171,7 @@ def check_correctness(
 # ============================================================================
 
 
-def test_from_linear_buffers(dtype: torch.dtype) -> Dict[str, Any]:
+def test_from_linear_buffers(dtype: torch.dtype) -> dict[str, Any]:
     """Verify that from_linear produces buffers with correct shapes/dtypes.
 
     Args:
@@ -180,7 +181,7 @@ def test_from_linear_buffers(dtype: torch.dtype) -> Dict[str, Any]:
         Result dict.
     """
     n, k = 4096, 4096
-    result: Dict[str, Any] = {
+    result: dict[str, Any] = {
         "test_name": "from_linear buffers",
         "status": "FAIL",
     }
@@ -206,7 +207,7 @@ def test_from_linear_buffers(dtype: torch.dtype) -> Dict[str, Any]:
     return result
 
 
-def test_nd_input(dtype: torch.dtype) -> Dict[str, Any]:
+def test_nd_input(dtype: torch.dtype) -> dict[str, Any]:
     """Verify that 3-D input [..., K] -> [..., N] matches nn.Linear.
 
     Args:
@@ -216,7 +217,7 @@ def test_nd_input(dtype: torch.dtype) -> Dict[str, Any]:
         Result dict.
     """
     B, S, K, N = 2, 17, 4096, 4096
-    result: Dict[str, Any] = {
+    result: dict[str, Any] = {
         "test_name": "N-D input (2,17,K)",
         "status": "FAIL",
     }
@@ -229,7 +230,7 @@ def test_nd_input(dtype: torch.dtype) -> Dict[str, Any]:
         with torch.no_grad():
             ref = linear(x).float()
             out = nvfp4(x).float()
-    except Exception as e:
+    except (RuntimeError, ValueError) as e:
         result["status"] = f"ERROR: {e}"
         return result
 
@@ -245,7 +246,7 @@ def test_nd_input(dtype: torch.dtype) -> Dict[str, Any]:
     return result
 
 
-def test_state_dict_roundtrip(dtype: torch.dtype) -> Dict[str, Any]:
+def test_state_dict_roundtrip(dtype: torch.dtype) -> dict[str, Any]:
     """Save state_dict, load into fresh module, verify identical output.
 
     Args:
@@ -255,7 +256,7 @@ def test_state_dict_roundtrip(dtype: torch.dtype) -> Dict[str, Any]:
         Result dict.
     """
     N, K = 4096, 4096
-    result: Dict[str, Any] = {
+    result: dict[str, Any] = {
         "test_name": "state_dict round-trip",
         "status": "FAIL",
     }
@@ -285,19 +286,19 @@ def test_state_dict_roundtrip(dtype: torch.dtype) -> Dict[str, Any]:
             result["status"] = f"FAIL(max_diff={diff:.2e})"
         else:
             result["status"] = "PASS"
-    except Exception as e:
+    except (OSError, RuntimeError, ValueError) as e:
         result["status"] = f"ERROR: {e}"
     return result
 
 
-def test_zero_input() -> Dict[str, Any]:
+def test_zero_input() -> dict[str, Any]:
     """Verify that all-zero activation produces finite output.
 
     Returns:
         Result dict.
     """
     M, N, K = 4, 4096, 4096
-    result: Dict[str, Any] = {
+    result: dict[str, Any] = {
         "test_name": "zero input",
         "status": "FAIL",
     }
@@ -315,24 +316,27 @@ def test_zero_input() -> Dict[str, Any]:
         else:
             n_inf = (~out.isfinite()).sum().item()
             result["status"] = f"FAIL({n_inf} non-finite)"
-    except Exception as e:
+    except (RuntimeError, ValueError) as e:
         result["status"] = f"ERROR: {e}"
     return result
 
 
-def test_auto_no_cuda_core() -> Dict[str, Any]:
-    """Verify auto GEMM backend does not select cuda_core for decode shapes.
+def test_heuristic_no_cuda_core() -> dict[str, Any]:
+    """Verify heuristic GEMM does not select cuda_core for decode shapes.
 
     Returns:
         Result dict.
     """
-    result: Dict[str, Any] = {
-        "test_name": "auto != cuda_core",
+    result: dict[str, Any] = {
+        "test_name": "heuristic != cuda_core",
         "status": "FAIL",
     }
 
     linear = nn.Linear(4096, 4096, bias=False).to(device="cuda", dtype=torch.bfloat16)
-    nvfp4 = NVFP4DynamicLinear.from_linear(linear, gemm_backend="auto")
+    nvfp4 = NVFP4DynamicLinear.from_linear(
+        linear,
+        gemm_backend="heuristic",
+    )
 
     resolved = nvfp4._resolve_gemm_backend(M=1, N=4096, K=4096)
     if resolved == "cuda_core":
@@ -351,7 +355,7 @@ def test_auto_no_cuda_core() -> Dict[str, Any]:
 
 def test_fouroversix_correctness(
     m: int, n: int, k: int, dtype: torch.dtype, scale_rule: str,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Check fouroversix quant_backend correctness.
 
     Args:
@@ -364,7 +368,7 @@ def test_fouroversix_correctness(
     Returns:
         Result dict.
     """
-    result: Dict[str, Any] = {
+    result: dict[str, Any] = {
         "M": m, "N": n, "K": k,
         "gemm": "cublaslt", "quant": f"f46/{scale_rule}",
         "bias": "no",
@@ -376,7 +380,7 @@ def test_fouroversix_correctness(
     try:
         from fouroversix import QuantizationConfig
         config = QuantizationConfig(scale_rule=scale_rule)
-    except Exception as e:
+    except (ImportError, RuntimeError, ValueError) as e:
         result["status"] = f"SKIP({e})"
         return result
 
@@ -390,7 +394,7 @@ def test_fouroversix_correctness(
             quant_backend="fouroversix",
             quant_config=config,
         )
-    except Exception as e:
+    except (ImportError, RuntimeError, ValueError) as e:
         result["status"] = f"ERROR(init): {e}"
         return result
 
@@ -400,7 +404,7 @@ def test_fouroversix_correctness(
     try:
         with torch.no_grad():
             out = nvfp4(x).float()
-    except Exception as e:
+    except (ImportError, RuntimeError, ValueError) as e:
         result["status"] = f"ERROR(fwd): {e}"
         return result
 
@@ -419,13 +423,13 @@ def test_fouroversix_correctness(
     return result
 
 
-def test_fouroversix_unavailable() -> Dict[str, Any]:
+def test_fouroversix_unavailable() -> dict[str, Any]:
     """Verify that quant_backend='fouroversix' raises ImportError when unavailable.
 
     Returns:
         Result dict.
     """
-    result: Dict[str, Any] = {
+    result: dict[str, Any] = {
         "test_name": "f46/unavailable guard",
         "status": "SKIP",
     }
@@ -439,7 +443,7 @@ def test_fouroversix_unavailable() -> Dict[str, Any]:
         result["status"] = "FAIL(no error raised)"
     except ImportError:
         result["status"] = "PASS"
-    except Exception as e:
+    except (RuntimeError, ValueError) as e:
         result["status"] = f"FAIL(wrong error: {type(e).__name__})"
     return result
 
@@ -460,7 +464,7 @@ def _colorize_padded(status: str, width: int) -> str:
     padded = f"{status:<{width}}"
     if status.startswith("PASS"):
         return f"{_GREEN}{padded}{_RESET}"
-    if status.startswith("FAIL") or status.startswith("ERROR"):
+    if status.startswith(("FAIL", "ERROR")):
         return f"{_RED}{padded}{_RESET}"
     if status == "WARN":
         return f"{_YELLOW}{padded}{_RESET}"
@@ -475,7 +479,7 @@ def _fmt_float(v: float) -> str:
     return "NaN"
 
 
-def print_correctness_table(results: List[Dict[str, Any]]):
+def print_correctness_table(results: list[dict[str, Any]]):
     """Print correctness test results with metrics.
 
     Args:
@@ -491,7 +495,7 @@ def print_correctness_table(results: List[Dict[str, Any]]):
     )
     sep = "  " + "-" * (len(header) - 2)
 
-    print(f"\n  Correctness Tests")
+    print("\n  Correctness Tests")
     print(header)
     print(sep)
 
@@ -509,7 +513,7 @@ def print_correctness_table(results: List[Dict[str, Any]]):
         )
 
 
-def print_structural_table(results: List[Dict[str, Any]], start_idx: int = 1):
+def print_structural_table(results: list[dict[str, Any]], start_idx: int = 1):
     """Print structural test results (pass/fail, with footnotes for notes).
 
     Args:
@@ -525,7 +529,7 @@ def print_structural_table(results: List[Dict[str, Any]], start_idx: int = 1):
     header = f"  {'#':>3}  {'status':<8}  {'test'}"
     sep = "  " + "-" * 40
 
-    print(f"\n  Structural Tests (buffer shapes, N-D input, state_dict, numerical stability)")
+    print("\n  Structural Tests (buffer shapes, N-D input, state_dict, numerical stability)")
     print(header)
     print(sep)
 
@@ -554,7 +558,11 @@ def print_structural_table(results: List[Dict[str, Any]], start_idx: int = 1):
 # ============================================================================
 
 
-def _make_quant_label(quant_backend: str, scale_rule: str, quant_config: object) -> str:
+def _make_quant_label(
+    quant_backend: str,
+    scale_rule: str,
+    quant_config: object,  # noqa: OBJECT_OK -- optional package config.
+) -> str:
     if quant_backend == "fouroversix" and quant_config is not None:
         return f"f46/{quant_config.scale_rule.value}"
     if scale_rule != "static_6":
@@ -582,10 +590,10 @@ def _measure_us(fn, warmup: int, repeat: int) -> float:
 
 
 def benchmark_linear(
-    shapes: List[tuple],
-    configs: List[Dict[str, Any]],
+    shapes: list[tuple],
+    configs: list[dict[str, Any]],
     dtype: torch.dtype = torch.bfloat16,
-    gemm_backend: str = "auto",
+    gemm_backend: str = "heuristic",
     warmup: int = 5,
     repeat: int = 20,
 ):
@@ -606,13 +614,19 @@ def benchmark_linear(
         warmup: Warmup iterations.
         repeat: Timed iterations.
     """
-    from tllm_linear_lite.nvfp4_gemm import nvfp4_gemm
     from tllm_linear_lite.amax import cuda_prologue
+    from tllm_linear_lite.nvfp4_gemm import nvfp4_gemm
+    from tllm_linear_lite.quantize import (
+        _FOUROVERSIX_QUANT_RANGE as _fqr,
+    )
+    from tllm_linear_lite.quantize import (
+        _SCALE_RULE_MAP as _srm,
+    )
+    from tllm_linear_lite.quantize import (
+        _TLLM_QUANT_RANGE as _tqr,
+    )
     from tllm_linear_lite.quantize import (
         fp4_quantize as _fp4_quantize,
-        _SCALE_RULE_MAP as _srm,
-        _TLLM_QUANT_RANGE as _tqr,
-        _FOUROVERSIX_QUANT_RANGE as _fqr,
     )
 
     _EPS = 1e-12
@@ -643,7 +657,7 @@ def benchmark_linear(
                     linear, gemm_backend=gemm_backend,
                     quant_backend=qb, scale_rule=sr, quant_config=qc,
                 )
-            except Exception as e:
+            except (ImportError, RuntimeError, ValueError) as e:
                 print(f"  [WARN] {cfg['label']}: {e}")
                 prologue_us_list.append(float("nan"))
                 quant_us_list.append(float("nan"))
@@ -654,41 +668,53 @@ def benchmark_linear(
                 is_adaptive = _srm.get(sr, 0) != 0
                 qr = _fqr if is_adaptive else _tqr
 
-                def _prologue():
-                    return cuda_prologue(x_2d, quant_range=qr, eps=_EPS)
-
-                prologue_us = _measure_us(_prologue, warmup, repeat)
-
-                with torch.no_grad():
-                    act_amax, act_gs = _prologue()
-
-                def _quant():
-                    return _fp4_quantize(x_2d, global_scale=act_gs, swizzled=True, scale_rule=sr)
-
-                quant_us = _measure_us(_quant, warmup, repeat)
+                prologue_fn = partial(
+                    cuda_prologue,
+                    x_2d,
+                    quant_range=qr,
+                    eps=_EPS,
+                )
+                prologue_us = _measure_us(prologue_fn, warmup, repeat)
 
                 with torch.no_grad():
-                    act_fp4, act_sf = _quant()
+                    act_amax, act_gs = prologue_fn()
+
+                quant_fn = partial(
+                    _fp4_quantize,
+                    x_2d,
+                    global_scale=act_gs,
+                    swizzled=True,
+                    scale_rule=sr,
+                )
+                quant_us = _measure_us(quant_fn, warmup, repeat)
+
+                with torch.no_grad():
+                    act_fp4, act_sf = quant_fn()
 
             else:
                 from fouroversix.quantize.cuda import CUDAQuantizeBackend
                 f46_cfg = qc
 
-                def _prologue():
-                    return CUDAQuantizeBackend.quantize_fp4_prologue(x_2d, f46_cfg)
-
-                prologue_us = _measure_us(_prologue, warmup, repeat)
-
-                with torch.no_grad():
-                    intermediates = _prologue()
-
-                def _quant():
-                    return CUDAQuantizeBackend.quantize_fp4_main(x_2d, intermediates, f46_cfg)
-
-                quant_us = _measure_us(_quant, warmup, repeat)
+                prologue_fn = partial(
+                    CUDAQuantizeBackend.quantize_fp4_prologue,
+                    x_2d,
+                    f46_cfg,
+                )
+                prologue_us = _measure_us(prologue_fn, warmup, repeat)
 
                 with torch.no_grad():
-                    qt = _quant()
+                    intermediates = prologue_fn()
+
+                quant_fn = partial(
+                    CUDAQuantizeBackend.quantize_fp4_main,
+                    x_2d,
+                    intermediates,
+                    f46_cfg,
+                )
+                quant_us = _measure_us(quant_fn, warmup, repeat)
+
+                with torch.no_grad():
+                    qt = quant_fn()
                     act_fp4 = qt.values
                     act_sf = qt.scale_factors.view(torch.uint8)
                     act_amax = qt.amax.float().clamp_min(_EPS)
@@ -696,14 +722,17 @@ def benchmark_linear(
             alpha = (act_amax * nvfp4.alpha_multiplier).to(torch.float32)
             be = nvfp4._resolve_gemm_backend(m, n, k)
 
-            def _gemm():
-                return nvfp4_gemm(
-                    act_fp4, nvfp4.weight_fp4,
-                    act_sf, nvfp4.weight_sf,
-                    alpha, output_dtype=dtype, backend=be,
-                )
-
-            gemm_us = _measure_us(_gemm, warmup, repeat)
+            gemm_fn = partial(
+                nvfp4_gemm,
+                act_fp4,
+                nvfp4.weight_fp4,
+                act_sf,
+                nvfp4.weight_sf,
+                alpha,
+                output_dtype=dtype,
+                backend=be,
+            )
+            gemm_us = _measure_us(gemm_fn, warmup, repeat)
 
             prologue_us_list.append(prologue_us)
             quant_us_list.append(quant_us)
@@ -745,8 +774,16 @@ def main():
     )
     parser.add_argument("--dtype", type=str, default="bfloat16",
                         choices=["float16", "bfloat16"])
-    parser.add_argument("--gemm-backend", type=str, default="auto",
-                        choices=["auto", "cutlass", "cublaslt", "cutedsl"])
+    parser.add_argument("--gemm-backend", type=str, default="heuristic",
+                        choices=[
+                            "heuristic",
+                            "cutlass",
+                            "cublaslt",
+                            "cutedsl",
+                            "autotune",
+                            "trtllm_gen",
+                            "flashinfer",
+                        ])
     parser.add_argument("--quant-backend", type=str, default="all",
                         choices=["tllm", "fouroversix", "all"])
     parser.add_argument("--no-bias", action="store_true",
@@ -774,7 +811,7 @@ def main():
     print(f"fouroversix:  {'available' if FOUROVERSIX_AVAILABLE else 'not installed'}")
     print(f"cutlass DSL:  {'available' if IS_CUTLASS_DSL_AVAILABLE else 'not available'}")
 
-    all_results: List[Dict[str, Any]] = []
+    all_results: list[dict[str, Any]] = []
 
     # ==================================================================
     # Correctness
@@ -839,8 +876,8 @@ def main():
         all_results.append(r)
         print(f" [{r['status']}]")
 
-        print("  auto != cuda_core ...", end="", flush=True)
-        r = test_auto_no_cuda_core()
+        print("  heuristic != cuda_core ...", end="", flush=True)
+        r = test_heuristic_no_cuda_core()
         all_results.append(r)
         print(f" [{r['status']}]")
 
@@ -894,7 +931,7 @@ def main():
     print("Performance Benchmark")
     print("=" * 80)
 
-    bench_configs: List[Dict[str, Any]] = []
+    bench_configs: list[dict[str, Any]] = []
 
     if args.quant_backend in ("tllm", "all"):
         bench_configs.append({"label": "tllm", "quant_backend": "tllm", "scale_rule": "static_6"})

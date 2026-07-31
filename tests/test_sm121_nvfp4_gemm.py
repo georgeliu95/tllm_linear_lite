@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import importlib.util
-from pathlib import Path
 import sys
+from collections.abc import Callable
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
+
+
+class ModuleLoadError(ImportError):
+    """A source module could not be loaded for an isolated contract test."""
 
 
 def _load_config_module() -> ModuleType:
@@ -19,7 +24,7 @@ def _load_config_module() -> ModuleType:
     )
     spec = importlib.util.spec_from_file_location("sm121_config", module_path)
     if spec is None or spec.loader is None:
-        raise RuntimeError(f"Cannot load module spec from {module_path}")
+        raise ModuleLoadError(f"Cannot load module spec from {module_path}")
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
@@ -83,11 +88,17 @@ def _load_nvfp4_gemm_module(
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
     monkeypatch.setitem(sys.modules, "tllm_linear_lite", fake_package)
     monkeypatch.setitem(sys.modules, "tllm_linear_lite.cutedsl", fake_cutedsl)
+    monkeypatch.delitem(
+        sys.modules, "tllm_linear_lite.nvfp4_autotune", raising=False
+    )
+    monkeypatch.delitem(
+        sys.modules, "tllm_linear_lite.nvfp4_cutedsl_runtime", raising=False
+    )
 
     module_path = package_root / "nvfp4_gemm.py"
     spec = importlib.util.spec_from_file_location("nvfp4_gemm_under_test", module_path)
     if spec is None or spec.loader is None:
-        raise RuntimeError(f"Cannot load module spec from {module_path}")
+        raise ModuleLoadError(f"Cannot load module spec from {module_path}")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module, native_calls, fake_bfloat16
@@ -109,7 +120,7 @@ def test_sm121_config_has_no_native_backend_routing_policy() -> None:
         (121, True),
     ],
 )
-def test_cutedsl_auto_sm_policy(
+def test_cutedsl_heuristic_sm_policy(
     monkeypatch: pytest.MonkeyPatch,
     sm_version: int,
     expected: bool,
@@ -174,20 +185,17 @@ def test_forced_cutedsl_on_sm121_never_falls_back_to_native_backend(
     # Given an SM121 problem that the removed hybrid policy sent to cuBLASLt.
     module, native_calls, bfloat16 = _load_nvfp4_gemm_module(monkeypatch)
     expected = _FakeTensor((39_000, 5120))
-    cutedsl_calls: list[tuple[int, int, int, int | None]] = []
+    cutedsl_calls: list[tuple[int, int, int, int]] = []
 
-    def run_cutedsl(
-        _act_fp4: _FakeTensor,
-        _weight_fp4: _FakeTensor,
-        _act_sf: _FakeTensor,
-        _weight_sf: _FakeTensor,
-        _alpha: _FakeTensor,
-        m: int,
-        n: int,
-        k: int,
-        sm_version: int | None = None,
-    ) -> _FakeTensor:
-        cutedsl_calls.append((m, n, k, sm_version))
+    def run_cutedsl(request) -> _FakeTensor:
+        cutedsl_calls.append(
+            (
+                request.shape.m,
+                request.shape.n,
+                request.shape.k,
+                request.sm_version,
+            ),
+        )
         return expected
 
     monkeypatch.setattr(module, "_run_cutedsl", run_cutedsl)
@@ -224,27 +232,27 @@ def test_cutedsl_runtime_cache_isolated_by_device_and_architecture(
             self,
             _shape: tuple[int, int, int],
             tactics: list[str],
-            _run_fn: object,
+            _run_fn: Callable[[str], str],
         ) -> str:
             return tactics[0]
 
     class FakeDatacenterRunner:
-        def __init__(self, output_dtype: object) -> None:
+        def __init__(self, output_dtype: _FakeDtype) -> None:
             assert output_dtype is module.torch.bfloat16
             created.append(("datacenter", current_device[0]))
 
         def get_valid_tactics(self, _m: int, _n: int, _k: int) -> list[str]:
             return ["datacenter"]
 
-        def run(self, *_args: object) -> str:
+        def run(self, *_args: _FakeTensor | str) -> str:
             return "datacenter"
 
     class FakeSm121Runner:
-        def __init__(self, output_dtype: object) -> None:
+        def __init__(self, output_dtype: _FakeDtype) -> None:
             assert output_dtype is module.torch.bfloat16
             created.append(("sm121", current_device[0]))
 
-        def run(self, *_args: object) -> str:
+        def run(self, *_args: _FakeTensor) -> str:
             return "sm121"
 
     tuner_module = ModuleType("tllm_linear_lite.cutedsl.tuner")
@@ -274,13 +282,26 @@ def test_cutedsl_runtime_cache_isolated_by_device_and_architecture(
         lambda: current_device[0],
     )
 
-    operands = tuple(_FakeTensor((1,)) for _ in range(5))
-    first = module._run_cutedsl(*operands, 1, 32, 32, sm_version=100)
+    operands = module.Nvfp4GemmOperands(
+        *tuple(_FakeTensor((1,)) for _ in range(5)),
+    )
+    shape = module.Nvfp4GemmShape(1, 32, 32)
+    request_100 = module.Nvfp4CuteDslRequest(
+        operands=operands,
+        shape=shape,
+        sm_version=100,
+    )
+    request_121 = module.Nvfp4CuteDslRequest(
+        operands=operands,
+        shape=shape,
+        sm_version=121,
+    )
+    first = module._run_cutedsl(request_100)
     current_device[0] = 1
-    second = module._run_cutedsl(*operands, 1, 32, 32, sm_version=121)
+    second = module._run_cutedsl(request_121)
     current_device[0] = 0
-    third = module._run_cutedsl(*operands, 1, 32, 32, sm_version=100)
+    third = module._run_cutedsl(request_100)
 
     assert (first, second, third) == ("datacenter", "sm121", "datacenter")
     assert created == [("datacenter", 0), ("sm121", 1)]
-    assert set(module._cutedsl_runners) == {(0, 100), (1, 121)}
+    assert set(module._cutedsl_runtime._CUTEDSL_RUNTIMES) == {(0, 100), (1, 121)}

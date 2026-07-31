@@ -1,6 +1,6 @@
 # tllm_linear_lite
 
-Standalone CUDA operators for quantized Linear and fused elementwise pipelines, extracted from [TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM) with **no TensorRT-LLM dependency**. Includes FP4 quantization, NVFP4 GEMM (Cute DSL + CUTLASS + cuBLASLt + CUDA core), FP8 block-scale quantization/GEMM, single-kernel CUDA amax/global_scale prologue, and fused Wan Q/K rotary embedding.
+Standalone CUDA operators for quantized Linear and fused elementwise pipelines, extracted from [TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM) with **no TensorRT-LLM dependency**. Includes FP4 quantization, NVFP4 GEMM (CuTe DSL + CUTLASS + cuBLASLt + CUDA core + optional TRTLLMGen/FlashInfer), FP8 block-scale quantization/GEMM, single-kernel CUDA amax/global_scale prologue, and fused Wan Q/K rotary embedding.
 
 ## Provided Ops
 
@@ -21,6 +21,7 @@ Standalone CUDA operators for quantized Linear and fused elementwise pipelines, 
 | `torch.ops.tllm_linear_lite.cutlass_fp4_gemm` | `(a, b, scale_a, scale_b, alpha, out_dtype?) -> Tensor` | CUTLASS 3.x FP4 GEMM, best perf (K%32==0, N%32==0) |
 | `torch.ops.tllm_linear_lite.cublaslt_fp4_gemm` | `(a, b, scale_a, scale_b, alpha, bias?, out_dtype?) -> Tensor` | cuBLASLt FP4 BlockScaleGemm, all shapes, supports fused bias epilogue |
 | `torch.ops.tllm_linear_lite.cuda_core_nvfp4_gemm` | `(a, b, scale_a, scale_b, alpha, out_dtype?) -> Tensor` | CUDA core FP4 GEMM, M <= 16 (decode phase) |
+| `torch.ops.tllm_linear_lite.trtllm_gen_fp4_gemm` | `(a, b, scale_a, scale_b, alpha, out_dtype?) -> Tensor` | Opt-in TRTLLMGen NVFP4 GEMM for SM100/SM103; dynamic M, N%128==0, K%64==0, FP16/BF16/FP32 output |
 | `torch.ops.tllm_linear_lite.cublaslt_fp8_blockscale_gemm` | `(a, b, scale_a, scale_b, out_dtype?) -> Tensor` | cuBLASLt FP8 BlockScale GEMM, FP16/BF16/FP32 output |
 | `torch.ops.tllm_linear_lite.sm89_fp8_blockscale_gemm` | `(a, b, scale_a, scale_b, out_dtype?) -> Tensor` | SM89 Ada FP8 BlockScale GEMM, BF16 output |
 | `torch.ops.tllm_linear_lite.deep_gemm_fp8_blockscale_gemm` | `(a, b, scale_a, scale_b, out_dtype?) -> Tensor` | SM90 Hopper deep_gemm FP8 BlockScale GEMM, BF16 output |
@@ -36,7 +37,8 @@ Standalone CUDA operators for quantized Linear and fused elementwise pipelines, 
 
 | Function | Module | Description |
 |----------|--------|-------------|
-| `nvfp4_gemm(...)` | `tllm_linear_lite.nvfp4_gemm` | Unified dispatch: `cuda_core` if M<=16 and N%2==0 and K%16==0; else `cutedsl` (Blackwell SM100/103/121 + bf16 + K%32==0 + cutlass-dsl; SM120 is force-only pending its own matrix); else `cutlass` if K%32==0 and N%32==0; else `cublaslt` |
+| `nvfp4_gemm(...)` | `tllm_linear_lite.nvfp4_gemm` | Unified static `heuristic`, empirical `autotune`, and explicit backend dispatch |
+| `clear_nvfp4_autotune_cache()` / `get_nvfp4_autotune_selections()` | `tllm_linear_lite.nvfp4_autotune` | Reset or inspect per-device/shape empirical backend selections |
 | `fp4_quantize(...)` | `tllm_linear_lite.quantize` | Unified quantize wrapper (`backend="tllm"` or optional `backend="fouroversix"`) |
 | `calculate_nvfp4_global_scale(...)` | `tllm_linear_lite.quantize` | Per-token / global NVFP4 scale (Python wrapper over C++ op) |
 | `CuteDSLNVFP4Runner` | `tllm_linear_lite.cutedsl.runner` | CuTe DSL JIT runner for datacenter Blackwell SM100/103 (bf16 output) |
@@ -45,7 +47,7 @@ Standalone CUDA operators for quantized Linear and fused elementwise pipelines, 
 | `cuda_amax(...)` | `tllm_linear_lite.amax` | Single-kernel global amax (raw, without scale computation) |
 | `triton_amax(...)` | `tllm_linear_lite.amax` | Global absolute maximum with autotuning (legacy, slower than cuda_prologue) |
 | `triton_amax_partial(...)` | `tllm_linear_lite.amax` | Block-level partial amax (no final reduction) |
-| `NVFP4DynamicLinear` | `tllm_linear_lite.nvfp4_linear` | End-to-end W4A4 dynamic-quantized `nn.Linear` replacement (tllm or fouroversix quant, auto GEMM dispatch) |
+| `NVFP4DynamicLinear` | `tllm_linear_lite.nvfp4_linear` | End-to-end W4A4 dynamic-quantized `nn.Linear` replacement with `heuristic`, `autotune`, or an explicit GEMM backend |
 | `fp8_blockscale_quantize_act(...)` | `tllm_linear_lite.quantize.fp8_blockscale` | FP8 1x128 activation quantize wrapper with `row_major`, `deepgemm`, or `trtllm_gen` scale layout |
 | `fp8_blockscale_quantize_weight(...)` | `tllm_linear_lite.quantize.fp8_blockscale` | FP8 128x128 weight quantize wrapper |
 | `fp8_blockscale_gemm(...)` | `tllm_linear_lite.fp8_blockscale_gemm` | Unified FP8 block-scale GEMM dispatch across cuBLASLt, SM89, SM90 deep_gemm, and (experimental, opt-in) Blackwell SM100/103 trtllm-gen |
@@ -67,9 +69,15 @@ tllm_linear_lite/
 │   └── cutlass/                    # CUTLASS @ e64a9136 (git submodule, header-only)
 ├── tllm_linear_lite/               # Python package
 │   ├── __init__.py                 # Loads .so, registers ops
-│   ├── nvfp4_gemm.py              # Unified GEMM dispatch (auto/cutedsl/cutlass/cublaslt/cuda_core)
+│   ├── nvfp4_gemm.py              # Unified built-in and optional GEMM dispatch
+│   ├── nvfp4_autotune.py          # Empirical backend policy, timings, and cache
+│   ├── nvfp4_cutedsl_runtime.py   # Device-local CuTe DSL runtime cache
+│   ├── trtllm_gen_gemm.py         # Vendored TRTLLMGen NVFP4 adapter
+│   ├── flashinfer_gemm.py         # Optional FlashInfer NVFP4 adapter
 │   ├── sm121_version_lock.py       # Immutable SM121 benchmark/runtime evidence
 │   ├── nvfp4_linear.py            # NVFP4DynamicLinear nn.Module (fused quantize + GEMM)
+│   ├── nvfp4_linear_backend.py    # Linear backend policy
+│   ├── nvfp4_linear_quantization.py # Linear quantization policy
 │   ├── fp8_blockscale_gemm.py     # Unified FP8 block-scale GEMM dispatch
 │   ├── fp8_blockscale_linear.py   # FP8BlockScaleDynamicLinear nn.Module
 │   ├── svdquant.py                # SVDQuant decomposition (smoothing + low-rank SVD + residual)
@@ -185,6 +193,15 @@ CUDA_HOME=/usr/local/cuda TORCH_CUDA_ARCH_LIST="9.0" uv pip install -e . --syste
 # Optional: install Cute DSL backend dependencies
 pip install "nvidia-cutlass-dsl[cu13]>=4.6.1" cuda-core apache-tvm-ffi==0.1.12
 # Or: pip install -e ".[cutedsl]"
+
+# Optional: install the FlashInfer Python backend
+pip install -e ".[flashinfer]"
+
+# Optional: compile the vendored TRTLLMGen FP4/FP8 ops (SM100/SM103)
+TLLM_LINEAR_LITE_BUILD_MODE=full \
+TLLM_LINEAR_LITE_ENABLE_TRTLLM_GEN=1 \
+TORCH_CUDA_ARCH_LIST="10.0a;10.3a" \
+    pip install -e ".[trtllm_gen]" --no-build-isolation
 ```
 
 > **Note**: use the architecture-specific target: `10.0a`/`sm_100a` for
@@ -270,19 +287,52 @@ fp4_packed_sm120_opt, scale_factors_sm120_opt = torch.ops.tllm_linear_lite.fp4_q
 ```python
 from tllm_linear_lite.nvfp4_gemm import nvfp4_gemm
 
-# Backend selection:
+# Static heuristic selection:
 # - cuda_core: M<=16 and N%2==0 and K%16==0
 # - SM100/103/121: CuTe DSL when bf16, K%32==0, and cutlass-dsl is installed
 # - SM120: explicit backend="cutedsl" only, pending an SM120 no-regression matrix
 # - cutlass: K%32==0 and N%32==0
 # - fallback: cublaslt
+# - trtllm_gen: explicit/autotune, opt-in build, SM100/103, N%128==0, K%64==0
+# - flashinfer: explicit/autotune, optional package, K%32==0, FP16/BF16 output
 output = nvfp4_gemm(
     act_fp4, weight_fp4, act_sf, weight_sf, alpha,
     bias=bias,  # fused in cublaslt; post-add in other backends
     output_dtype=torch.bfloat16,
-    backend="auto",  # or "cutedsl", "cutlass", "cublaslt", "cuda_core"
+    backend="heuristic",
 )
 ```
+
+Use `backend="autotune"` when the best backend depends on the real workload:
+
+```python
+from tllm_linear_lite.nvfp4_autotune import (
+    clear_nvfp4_autotune_cache,
+    get_nvfp4_autotune_selections,
+)
+
+output = nvfp4_gemm(
+    act_fp4, weight_fp4, act_sf, weight_sf, alpha,
+    bias=bias,
+    output_dtype=torch.bfloat16,
+    backend="autotune",
+)
+
+for selection in get_nvfp4_autotune_selections():
+    print(selection.key, selection.backend, selection.measurements)
+
+# Re-run first-use tuning, for example after changing the runtime environment.
+clear_nvfp4_autotune_cache()
+```
+
+The first call uses two warmups and the median of five CUDA-event timings for
+each shape-, dtype-, and architecture-compatible SWIZZLED-scale backend.
+Selections are cached by CUDA device, SM, M/N/K, output dtype, bias presence,
+and CuTe DSL availability. A failed optional backend is recorded in
+`selection.failures` and skipped. `cuda_core` is excluded because it requires
+a LINEAR activation-scale layout. An uncached first call during CUDA Graph
+capture raises an error; warm the shape before capture. `backend="heuristic"`
+performs no cross-backend benchmarking.
 
 ### NVFP4DynamicLinear (nn.Module)
 
@@ -311,12 +361,26 @@ nvfp4_mse = NVFP4DynamicLinear.from_linear(linear, scale_rule="mse")
 
 # Explicit GEMM backend selection
 nvfp4_cublaslt = NVFP4DynamicLinear.from_linear(linear, gemm_backend="cublaslt")
+nvfp4_trtllm_gen = NVFP4DynamicLinear.from_linear(
+    linear, gemm_backend="trtllm_gen"
+)
+nvfp4_flashinfer = NVFP4DynamicLinear.from_linear(
+    linear, gemm_backend="flashinfer"
+)
+nvfp4_tuned = NVFP4DynamicLinear.from_linear(
+    linear, gemm_backend="autotune"
+)
 ```
 
 > **Known limitations**:
-> - K must be a multiple of 32 for cutlass/cutedsl backends (auto-fallback to cublaslt otherwise)
+> - K must be a multiple of 32 for cutlass/cutedsl backends (`heuristic` falls back to cublaslt otherwise)
 > - Only SWIZZLED scale factor layout (cuda_core backend not used by the module)
 > - Bias epilogue fusion only on cublaslt backend; other backends use post-GEMM addition
+> - Static `heuristic` never selects TRTLLMGen or FlashInfer; empirical
+>   `autotune` can consider them when their shape/dtype/SM contracts match
+> - TRTLLMGen requires an opt-in full build on SM100/SM103, with N%128==0 and K%64==0
+> - FlashInfer requires the optional `flashinfer-python` package, K%32==0,
+>   and FP16/BF16 output
 
 ### FP8 BlockScale Quantization
 
@@ -525,6 +589,7 @@ compute-sanitizer --tool memcheck python tests/test_quantize.py --tma-linear-tai
 python -m unittest tests.test_wan_qk_rope            # fused Wan RoPE source + CUDA correctness
 python benchmark/wan_qk_rope_benchmark.py --sequence-length 75600 --heads 40 --warmup 5 --iterations 20
 python tests/test_nvfp4_gemm.py                      # GEMM multi-backend correctness
+python -m pytest -q tests/test_nvfp4_autotune.py tests/test_nvfp4_autotune_gpu.py
 python -m pytest -q tests/test_sm121_nvfp4_gemm.py tests/test_sm121_runner_segments.py tests/test_sm121_version_lock.py
 python tests/benchmark_sm121_nvfp4_matrix.py --help # SM121 matrix; optional vLLM comparator
 python tests/profile_sm121_nvfp4_matrix_nsys.py --help  # SM121 NVTX/Nsys driver
@@ -603,6 +668,9 @@ See comment blocks at top of each file for detailed diff from TRT-LLM originals.
 - [x] `nvfp4_gemm` -- Unified Python dispatch layer
 - [x] `cutlass_fp4_gemm` -- CUTLASS 3.x NVFP4 GEMM (SM100/103/120, best perf)
 - [x] Cute DSL NVFP4 GEMM -- Python-based Blackwell kernels (SM100/103/120/121, JIT compiled)
+- [x] TRTLLMGen NVFP4 GEMM -- opt-in vendored SM100/103 backend with cubin integrity validation
+- [x] FlashInfer NVFP4 GEMM -- optional Python adapter for compatible unshuffled 128x4 operands
+- [x] NVFP4 backend autotune -- first-use CUDA-event comparison, failure isolation, observable per-shape cache, and CUDA Graph guard
 - [x] cuBLASLt bias epilogue -- `nvfp4_gemm(..., bias=...)` uses fused epilogue on cublaslt backend
 - [x] Optional fouroversix wrapper -- `tllm_linear_lite.quantize.fp4_quantize(..., backend="fouroversix")`
 - [x] **SM120 quantize dispatch** -- `kernelVersion=1` (`AUTO`) selects the native 256-bit LDG kernel or warp-specialized `TMA_GENERIC` by measured workload size; `kernelVersion=2` forces `TMA_GENERIC`, and `kernelVersion=3` selects `TMA_SM120_OPT`; FP16/BF16→FP4 with NVFP4 E4M3 scales
