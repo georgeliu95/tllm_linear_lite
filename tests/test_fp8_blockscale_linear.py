@@ -35,7 +35,7 @@ import torch
 import torch.nn as nn
 
 import tllm_linear_lite  # noqa: F401 -- loads _C.so
-from tllm_linear_lite.fp8_blockscale_linear import FP8BlockScaleDynamicLinear
+from tllm_linear_lite.layers.linear.fp8_blockscale_dynamic_linear import FP8BlockScaleDynamicLinear
 
 
 def _sm_version() -> int:
@@ -126,7 +126,7 @@ def test_rejects_unaligned_in_features(device):
 
 def test_explicit_resolved_matches_auto(device):
     """`auto` should produce the same output as the explicitly-resolved backend."""
-    from tllm_linear_lite.fp8_blockscale_gemm import resolve_backend
+    from tllm_linear_lite.ops.gemm.fp8_blockscale import resolve_backend
 
     in_f, out_f = 128, 256
     linear = _make_linear(in_f, out_f, False, torch.bfloat16, device)
@@ -164,8 +164,8 @@ def test_explicit_resolved_matches_auto(device):
         pytest.param(
             "cublaslt",
             marks=pytest.mark.skipif(
-                torch.cuda.is_available() and _sm_version() in (100, 103),
-                reason="cuBLASLt FP8 blockscale is not supported on Blackwell",
+                torch.cuda.is_available() and _sm_version() != 90,
+                reason="cuBLASLt FP8 blockscale requires Hopper (SM90)",
             ),
         ),
     ],
@@ -191,7 +191,7 @@ def test_auto_fp16_linear_uses_supported_backend(device):
     fp8 = FP8BlockScaleDynamicLinear.from_linear(linear, gemm_backend="auto")
 
     x = torch.randn(16, in_f, dtype=torch.float16, device=device)
-    if _sm_version() in (100, 103):
+    if _sm_version() != 90:
         with pytest.raises(ValueError, match="No FP8 blockscale GEMM backend"):
             fp8(x)
         return

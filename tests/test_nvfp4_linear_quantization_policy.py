@@ -17,9 +17,9 @@ def _load_quantization_policy() -> ModuleType:
 
     fake_package = ModuleType("tllm_linear_lite")
     fake_package.__path__ = [str(package_root)]
-    fake_amax = ModuleType("tllm_linear_lite.amax")
+    fake_amax = ModuleType("tllm_linear_lite.ops.amax")
     fake_amax.cuda_prologue = lambda *args, **kwargs: None
-    fake_quantize = ModuleType("tllm_linear_lite.quantize")
+    fake_quantize = ModuleType("tllm_linear_lite.ops.quantize")
     fake_quantize._FOUROVERSIX_QUANT_RANGE = 1536.0
     fake_quantize._SCALE_RULE_MAP = {
         "static_6": 0,
@@ -31,7 +31,7 @@ def _load_quantization_policy() -> ModuleType:
     fake_quantize.fp4_quantize = lambda *args, **kwargs: None
 
     module_name = "nvfp4_linear_quantization_policy_under_test"
-    module_path = package_root / "nvfp4_linear_quantization.py"
+    module_path = package_root / "ops" / "quantize" / "nvfp4.py"
     spec = importlib.util.spec_from_file_location(module_name, module_path)
     if spec is None or spec.loader is None:
         raise ImportError(f"Cannot load module spec from {module_path}")
@@ -41,8 +41,8 @@ def _load_quantization_policy() -> ModuleType:
         {
             "torch": fake_torch,
             "tllm_linear_lite": fake_package,
-            "tllm_linear_lite.amax": fake_amax,
-            "tllm_linear_lite.quantize": fake_quantize,
+            "tllm_linear_lite.ops.amax": fake_amax,
+            "tllm_linear_lite.ops.quantize": fake_quantize,
         },
     ):
         module = importlib.util.module_from_spec(spec)

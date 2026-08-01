@@ -49,6 +49,9 @@ class _FakeTensor:
 
 def _load_nvfp4_gemm_module() -> tuple[ModuleType, _FakeDtype]:
     package_root = Path(__file__).parents[1] / "tllm_linear_lite"
+    for name in tuple(sys.modules):
+        if name.startswith("tllm_linear_lite.ops."):
+            sys.modules.pop(name)
     fake_bfloat16 = _FakeDtype()
     fake_torch = ModuleType("torch")
     fake_torch.Tensor = _FakeTensor
@@ -64,14 +67,10 @@ def _load_nvfp4_gemm_module() -> tuple[ModuleType, _FakeDtype]:
 
     fake_package = ModuleType("tllm_linear_lite")
     fake_package.__path__ = [str(package_root)]
-    fake_cutedsl = ModuleType("tllm_linear_lite.cutedsl")
-    fake_cutedsl.__path__ = [str(package_root / "cutedsl")]
-    fake_cutedsl.IS_CUTLASS_DSL_AVAILABLE = False
     sys.modules["torch"] = fake_torch
     sys.modules["tllm_linear_lite"] = fake_package
-    sys.modules["tllm_linear_lite.cutedsl"] = fake_cutedsl
 
-    module_path = package_root / "nvfp4_gemm.py"
+    module_path = package_root / "ops" / "gemm" / "nvfp4" / "api.py"
     spec = importlib.util.spec_from_file_location(
         "nvfp4_gemm_flashinfer_contracts_under_test",
         module_path,
@@ -87,7 +86,11 @@ def _load_flashinfer_adapter() -> ModuleType:
     module_path = (
         Path(__file__).parents[1]
         / "tllm_linear_lite"
-        / "flashinfer_gemm.py"
+        / "ops"
+        / "gemm"
+        / "nvfp4"
+        / "backends"
+        / "flashinfer.py"
     )
     spec = importlib.util.spec_from_file_location(
         "flashinfer_gemm_contracts_under_test",
@@ -101,7 +104,24 @@ def _load_flashinfer_adapter() -> ModuleType:
     return module
 
 
+def _request(
+    operands: SimpleNamespace,
+    output_dtype: _FakeDtype,
+    bias: _FakeTensor | None = None,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        operands=operands,
+        output_dtype=output_dtype,
+        bias=bias,
+    )
+
+
 class FlashInferBackendContractTests(unittest.TestCase):
+    def setUp(self) -> None:
+        modules_patch = patch.dict(sys.modules)
+        modules_patch.start()
+        self.addCleanup(modules_patch.stop)
+
     def test_explicit_flashinfer_delegates(self) -> None:
         module, bfloat16 = _load_nvfp4_gemm_module()
         act = _FakeTensor((64, 128))
@@ -114,7 +134,7 @@ class FlashInferBackendContractTests(unittest.TestCase):
 
         with patch.object(
             module,
-            "flashinfer_nvfp4_gemm",
+            "run_flashinfer",
             return_value=expected,
         ) as run_flashinfer:
             actual = module.nvfp4_gemm(
@@ -130,15 +150,16 @@ class FlashInferBackendContractTests(unittest.TestCase):
 
         self.assertIs(actual, expected)
         run_flashinfer.assert_called_once()
-        operands, actual_dtype, actual_bias = run_flashinfer.call_args.args
+        request = run_flashinfer.call_args.args[0]
+        operands = request.operands
         self.assertIs(operands.act_fp4, act)
         self.assertIs(operands.weight_fp4, weight)
         self.assertIs(operands.act_sf, act_sf)
         self.assertIs(operands.weight_sf, weight_sf)
         self.assertIs(operands.alpha, alpha)
-        self.assertIs(actual_dtype, bfloat16)
-        self.assertIs(actual_bias, bias)
-        self.assertIn("flashinfer", module._BACKENDS)
+        self.assertIs(request.output_dtype, bfloat16)
+        self.assertIs(request.bias, bias)
+        self.assertIn("flashinfer", module.NVFP4_GEMM_BACKENDS)
 
     def test_adapter_uses_compatible_nvfp4_layout(self) -> None:
         _, bfloat16 = _load_nvfp4_gemm_module()
@@ -159,18 +180,14 @@ class FlashInferBackendContractTests(unittest.TestCase):
         fake_flashinfer.mm_fp4 = mm_fp4
         with patch.dict(sys.modules, {"flashinfer": fake_flashinfer}):
             adapter = _load_flashinfer_adapter()
-            operands = adapter.Nvfp4GemmOperands(
+            operands = SimpleNamespace(
                 act_fp4=act,
                 weight_fp4=weight,
                 act_sf=act_sf,
                 weight_sf=weight_sf,
                 alpha=alpha,
             )
-            actual = adapter.flashinfer_nvfp4_gemm(
-                operands,
-                bfloat16,
-                bias,
-            )
+            actual = adapter.run(_request(operands, bfloat16, bias))
 
         self.assertIs(actual, out)
         self.assertEqual(
@@ -210,7 +227,7 @@ class FlashInferBackendContractTests(unittest.TestCase):
         fake_flashinfer.mm_fp4 = mm_fp4
         with patch.dict(sys.modules, {"flashinfer": fake_flashinfer}):
             adapter = _load_flashinfer_adapter()
-            operands = adapter.Nvfp4GemmOperands(
+            operands = SimpleNamespace(
                 act_fp4=_FakeTensor((64, 128)),
                 weight_fp4=_FakeTensor((256, 128)),
                 act_sf=_FakeTensor((2047,)),
@@ -222,7 +239,7 @@ class FlashInferBackendContractTests(unittest.TestCase):
                 adapter.FlashInferScaleLayoutError,
                 r"act_sf has 2047 scale bytes",
             ):
-                adapter.flashinfer_nvfp4_gemm(operands, bfloat16)
+                adapter.run(_request(operands, bfloat16))
 
         self.assertEqual(launches, [])
 
@@ -240,14 +257,14 @@ class FlashInferBackendContractTests(unittest.TestCase):
         fake_flashinfer.mm_fp4 = mm_fp4
         with patch.dict(sys.modules, {"flashinfer": fake_flashinfer}):
             adapter = _load_flashinfer_adapter()
-            operands = adapter.Nvfp4GemmOperands(
+            operands = SimpleNamespace(
                 act_fp4=_FakeTensor((64, 144)),
                 weight_fp4=_FakeTensor((128, 144)),
                 act_sf=act_sf,
                 weight_sf=weight_sf,
                 alpha=_FakeTensor((1,)),
             )
-            adapter.flashinfer_nvfp4_gemm(operands, bfloat16)
+            adapter.run(_request(operands, bfloat16))
 
         self.assertEqual(act_sf.viewed.shape, (128, 20))
         self.assertEqual(weight_sf.viewed.T.shape, (20, 128))
@@ -265,7 +282,7 @@ class FlashInferBackendContractTests(unittest.TestCase):
         fake_flashinfer.mm_fp4 = mm_fp4
         with patch.dict(sys.modules, {"flashinfer": fake_flashinfer}):
             adapter = _load_flashinfer_adapter()
-            operands = adapter.Nvfp4GemmOperands(
+            operands = SimpleNamespace(
                 act_fp4=_FakeTensor((64, 136)),
                 weight_fp4=_FakeTensor((128, 136)),
                 act_sf=_FakeTensor((2560,)),
@@ -277,7 +294,7 @@ class FlashInferBackendContractTests(unittest.TestCase):
                 adapter.FlashInferInputShapeError,
                 r"K=272",
             ):
-                adapter.flashinfer_nvfp4_gemm(operands, bfloat16)
+                adapter.run(_request(operands, bfloat16))
 
         self.assertEqual(launches, [])
 
@@ -294,7 +311,7 @@ class FlashInferBackendContractTests(unittest.TestCase):
         fake_flashinfer.mm_fp4 = mm_fp4
         with patch.dict(sys.modules, {"flashinfer": fake_flashinfer}):
             adapter = _load_flashinfer_adapter()
-            operands = adapter.Nvfp4GemmOperands(
+            operands = SimpleNamespace(
                 act_fp4=_FakeTensor((64, 128)),
                 weight_fp4=_FakeTensor((256, 128)),
                 act_sf=_FakeTensor((512,)),
@@ -303,17 +320,14 @@ class FlashInferBackendContractTests(unittest.TestCase):
             )
 
             with self.assertRaises(adapter.FlashInferOutputDtypeError):
-                adapter.flashinfer_nvfp4_gemm(
-                    operands,
-                    fake_torch.float32,
-                )
+                adapter.run(_request(operands, fake_torch.float32))
 
         self.assertEqual(launches, [])
 
     def test_adapter_reports_missing_optional_dependency(self) -> None:
         _, bfloat16 = _load_nvfp4_gemm_module()
         adapter = _load_flashinfer_adapter()
-        operands = adapter.Nvfp4GemmOperands(
+        operands = SimpleNamespace(
             act_fp4=_FakeTensor((64, 128)),
             weight_fp4=_FakeTensor((256, 128)),
             act_sf=_FakeTensor((512,)),
@@ -325,7 +339,7 @@ class FlashInferBackendContractTests(unittest.TestCase):
             patch.dict(sys.modules, {"flashinfer": None}),
             self.assertRaises(adapter.FlashInferUnavailableError),
         ):
-            adapter.flashinfer_nvfp4_gemm(operands, bfloat16)
+            adapter.run(_request(operands, bfloat16))
 
 
 if __name__ == "__main__":

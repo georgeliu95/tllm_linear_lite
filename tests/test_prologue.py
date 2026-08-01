@@ -46,8 +46,8 @@ except ImportError:
     _HAS_NVTX = False
 
 import tllm_linear_lite  # noqa: F401 — ensure CUDA extension is loaded
-from tllm_linear_lite.amax.triton_amax import triton_amax
-from tllm_linear_lite.amax.cuda_amax import cuda_prologue
+from tllm_linear_lite.ops.amax.triton import triton_amax
+from tllm_linear_lite.ops.amax.cuda import cuda_prologue
 
 
 # ============================================================================
@@ -131,7 +131,7 @@ def make_candidates(
 
     # --- fouroversix prologue (optional) ---
     try:
-        from tllm_linear_lite.quantize import FOUROVERSIX_AVAILABLE
+        from tllm_linear_lite.ops.quantize import FOUROVERSIX_AVAILABLE
 
         if FOUROVERSIX_AVAILABLE:
             from fouroversix.quantize.cuda import CUDAQuantizeBackend
@@ -359,7 +359,7 @@ def _run_tune(K: int, dtype: torch.dtype, warmup: int, repeat: int) -> None:
     # Try to import f46
     f46_available = False
     try:
-        from tllm_linear_lite.quantize import FOUROVERSIX_AVAILABLE
+        from tllm_linear_lite.ops.quantize import FOUROVERSIX_AVAILABLE
         if FOUROVERSIX_AVAILABLE:
             from fouroversix.quantize.cuda import CUDAQuantizeBackend
             from fouroversix import QuantizationConfig

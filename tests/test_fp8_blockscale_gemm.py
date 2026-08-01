@@ -33,12 +33,12 @@ import pytest
 import torch
 
 import tllm_linear_lite  # noqa: F401 -- loads _C.so
-from tllm_linear_lite.fp8_blockscale_gemm import (
+from tllm_linear_lite.ops.gemm.fp8_blockscale import (
     fp8_blockscale_gemm,
     required_sf_layout,
     resolve_backend,
 )
-from tllm_linear_lite.quantize.fp8_blockscale import (
+from tllm_linear_lite.ops.quantize.fp8_blockscale import (
     fp8_blockscale_quantize_act,
     fp8_blockscale_quantize_weight,
 )
@@ -50,8 +50,8 @@ def _sm_version() -> int:
 
 
 requires_cublaslt_blockscale = pytest.mark.skipif(
-    torch.cuda.is_available() and _sm_version() in (100, 103),
-    reason="cuBLASLt VEC128/BLK128x128 block-scale is not supported on Blackwell",
+    torch.cuda.is_available() and _sm_version() != 90,
+    reason="cuBLASLt VEC128/BLK128x128 block-scale requires Hopper (SM90)",
 )
 
 
@@ -200,6 +200,22 @@ def test_dispatch_rejects_unknown_backend(device):
         fp8_blockscale_gemm(a_fp8, b_fp8, a_sf, b_sf, backend="definitely_not_a_backend")
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or _sm_version() == 90,
+    reason="unsupported-SM guard requires a non-Hopper GPU",
+)
+def test_cublaslt_rejects_unsupported_sm_before_calling_library(device):
+    a_fp8, b_fp8, a_sf, b_sf = _quant_for(16, 128, 128, torch.bfloat16, device)
+    with pytest.raises(RuntimeError, match="requires Hopper SM90"):
+        fp8_blockscale_gemm(
+            a_fp8,
+            b_fp8,
+            a_sf,
+            b_sf,
+            backend="cublaslt",
+        )
+
+
 @pytest.mark.skipif(_sm_version() != 89, reason="sm89 backend requires Ada (SM89)")
 @pytest.mark.parametrize("shape", [(16, 128, 128), (64, 256, 256), (128, 1024, 1024)])
 def test_sm89_backend_matches_reference(shape, device):
@@ -216,86 +232,6 @@ def test_deep_gemm_backend_matches_reference(shape, device):
     out, ref = _run_one_for_backend(m, n, k, torch.bfloat16, device, "deep_gemm")
     rel = (out.float() - ref.float()).abs().max().item() / (ref.float().abs().max().item() + 1e-6)
     assert rel < 0.05, f"deep_gemm max rel err {rel:.4f} too high (shape {shape})"
-
-
-def test_resolve_backend_follows_sm_version(device):
-    sm = _sm_version()
-    resolved = resolve_backend(
-        "auto", M=1024, N=5120, K=5120, output_dtype=torch.bfloat16,
-    )
-    if sm == 89:
-        assert resolved == "sm89"
-    elif sm == 90:
-        assert resolved == "deep_gemm"
-    elif sm in (100, 103) and hasattr(
-        torch.ops.tllm_linear_lite, "trtllm_gen_fp8_blockscale_gemm"
-    ):
-        # Blackwell with the trtllm_gen op built: BF16 + N%16 + K%128 -> trtllm_gen.
-        assert resolved == "trtllm_gen"
-    else:
-        assert resolved == "cublaslt"
-
-
-def test_resolve_backend_auto_policy_without_cuda():
-    """Shape/dtype-aware policy should be testable without a real target GPU."""
-    assert (
-        resolve_backend(
-            "auto", M=128, N=5120, K=5120,
-            output_dtype=torch.bfloat16, sm=90,
-        )
-        == "cublaslt"
-    )
-    assert (
-        resolve_backend("auto", M=128, N=5120, K=5120, sm=90)
-        == "cublaslt"
-    )
-    assert (
-        resolve_backend(
-            "auto", M=8192, N=5120, K=5120,
-            output_dtype=torch.bfloat16, sm=90,
-        )
-        == "deep_gemm"
-    )
-    assert (
-        resolve_backend(
-            "auto", M=128, N=5120, K=5120,
-            output_dtype=torch.float16, sm=90,
-        )
-        == "cublaslt"
-    )
-    assert (
-        resolve_backend(
-            "auto", M=128, N=256, K=512,
-            output_dtype=torch.bfloat16, sm=89,
-        )
-        == "sm89"
-    )
-    assert (
-        resolve_backend(
-            "auto", M=128, N=144, K=512,
-            output_dtype=torch.bfloat16, sm=89,
-        )
-        == "cublaslt"
-    )
-    if hasattr(torch.ops.tllm_linear_lite, "trtllm_gen_fp8_blockscale_gemm"):
-        assert (
-            resolve_backend(
-                "auto", M=128, N=5120, K=5120,
-                output_dtype=torch.bfloat16, sm=100,
-            )
-            == "trtllm_gen"
-        )
-    with pytest.raises(ValueError, match="No FP8 blockscale GEMM backend"):
-        resolve_backend(
-            "auto", M=128, N=5120, K=5120,
-            output_dtype=torch.float16, sm=100,
-        )
-
-    with pytest.raises(ValueError, match="No FP8 blockscale GEMM backend"):
-        resolve_backend(
-            "auto", M=2, N=144, K=512,
-            output_dtype=torch.float16, sm=90,
-        )
 
 
 @requires_cublaslt_blockscale

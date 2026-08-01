@@ -7,4 +7,5 @@ recursive-include gemm/trtllm_gen/trtllmGen_gemm_export/cubins *.cubin.tar.zst C
 include gemm/trtllm_gen_fp8_blockscale_gemm_op.cpp
 include gemm/trtllm_gen_fp4_gemm_op.cpp
 include build_support/*.py
+include tllm_linear_lite/ops/fused/svdquant_nvfp4/cutedsl/VENDORED.md
 include .gitattributes

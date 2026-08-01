@@ -32,15 +32,15 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import tllm_linear_lite  # noqa: F401 - loads the native extension
-from tllm_linear_lite.fp8_blockscale_gemm import (
+from tllm_linear_lite.ops.gemm.fp8_blockscale import (
     fp8_blockscale_gemm,
     required_sf_layout,
     resolve_backend,
 )
-from tllm_linear_lite.fp8_blockscale_linear import FP8BlockScaleDynamicLinear
-from tllm_linear_lite.quantize.fp8_blockscale import fp8_blockscale_quantize_act
-from tllm_linear_lite.svdquant import svdquant_decompose
-from tllm_linear_lite.svdquant_fp8_linear import SVDQuantFP8BlockScaleLinear
+from tllm_linear_lite.layers.linear.fp8_blockscale_dynamic_linear import FP8BlockScaleDynamicLinear
+from tllm_linear_lite.ops.quantize.fp8_blockscale import fp8_blockscale_quantize_act
+from tllm_linear_lite.ops.decomposition.svdquant import svdquant_decompose
+from tllm_linear_lite.layers.linear.svdquant_fp8_blockscale_linear import SVDQuantFP8BlockScaleLinear
 
 
 @dataclass

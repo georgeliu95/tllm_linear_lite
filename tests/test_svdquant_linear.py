@@ -19,11 +19,11 @@ import torch
 import torch.nn as nn
 
 import tllm_linear_lite  # noqa: F401 -- loads _C.so
-from tllm_linear_lite.svdquant_fp8_linear import SVDQuantFP8BlockScaleLinear
-from tllm_linear_lite.svdquant_linear import (
+from tllm_linear_lite.layers.linear.svdquant_fp8_blockscale_linear import SVDQuantFP8BlockScaleLinear
+from tllm_linear_lite.layers.linear.svdquant_linear import (
     SVDQuantLinear,
     convert_to_svdquant,
-    normalize_svdquant_backend,
+    normalize_svdquant_implementation,
 )
 
 
@@ -34,13 +34,13 @@ def device():
     return torch.device("cuda")
 
 
-def test_backend_aliases():
-    assert normalize_svdquant_backend("fp8") == "fp8_blockscale"
-    assert normalize_svdquant_backend("fp8-blockscale") == "fp8_blockscale"
-    assert normalize_svdquant_backend("nvfp4") == "nvfp4_fused"
-    assert normalize_svdquant_backend("nvfp4-fused") == "nvfp4_fused"
-    with pytest.raises(ValueError, match="backend must be one of"):
-        normalize_svdquant_backend("unknown")
+def test_implementation_aliases():
+    assert normalize_svdquant_implementation("fp8") == "fp8_blockscale"
+    assert normalize_svdquant_implementation("fp8-blockscale") == "fp8_blockscale"
+    assert normalize_svdquant_implementation("nvfp4") == "nvfp4_fused"
+    assert normalize_svdquant_implementation("nvfp4-fused") == "nvfp4_fused"
+    with pytest.raises(ValueError, match="implementation must be one of"):
+        normalize_svdquant_implementation("unknown")
 
 
 def test_factory_default_backend_preserves_fp8_path(device):
@@ -70,4 +70,8 @@ def test_convert_to_svdquant_default_backend_preserves_fp8_path(device):
 def test_nvfp4_backend_requires_static_activation_scale(device):
     linear = nn.Linear(128, 128, bias=False, device=device, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="requires a static activation scale"):
-        SVDQuantLinear.from_linear(linear, backend="nvfp4_fused", rank=32)
+        SVDQuantLinear.from_linear(
+            linear,
+            implementation="nvfp4_fused",
+            rank=32,
+        )

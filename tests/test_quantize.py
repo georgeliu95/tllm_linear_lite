@@ -54,8 +54,8 @@ import nvtx
 
 # Load tllm_linear_lite CUDA extension
 import tllm_linear_lite  # noqa: F401
-from tllm_linear_lite.quantize import FOUROVERSIX_AVAILABLE, fp4_quantize as fp4_quantize_unified
-from tllm_linear_lite.amax.cuda_amax import cuda_prologue
+from tllm_linear_lite.ops.quantize import FOUROVERSIX_AVAILABLE, fp4_quantize as fp4_quantize_unified
+from tllm_linear_lite.ops.amax.cuda import cuda_prologue
 
 
 # ============================================================================
@@ -472,7 +472,7 @@ def run_quantize_kernel(
     return (act_fp4, act_sf), avg_time_us
 
 
-def test_accuracy(input_tensor: torch.Tensor) -> bool:
+def check_accuracy(input_tensor: torch.Tensor) -> bool:
     """Test quantization accuracy of all backends against original input.
 
     Compares dequantized outputs from tllm and fouroversix (multiple scale rules)
@@ -801,7 +801,7 @@ def benchmark(
     # ================================================================
     # tllm baseline: prologue (cuda_prologue) + kernel, measured both ways
     # ================================================================
-    from tllm_linear_lite.quantize import (
+    from tllm_linear_lite.ops.quantize import (
         _SCALE_RULE_MAP, _TLLM_QUANT_RANGE, _FOUROVERSIX_QUANT_RANGE,
     )
 
@@ -1189,7 +1189,7 @@ def main():
             print(f"  Error ratio (tllm/f46): {tllm_err / max(f46_err, 1e-10):.4f}")
     else:
         if not args.skip_verify:
-            if not test_accuracy(input_tensor):
+            if not check_accuracy(input_tensor):
                 print("\n[FAIL] Accuracy test failed, aborting.")
                 return
 

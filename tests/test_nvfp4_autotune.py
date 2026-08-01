@@ -45,9 +45,9 @@ def _load_autotune_module() -> tuple[ModuleType, SimpleNamespace]:
     fake_package = ModuleType("tllm_linear_lite")
     fake_package.__path__ = [str(package_root)]
     sys.modules["tllm_linear_lite"] = fake_package
-    sys.modules.pop("tllm_linear_lite.gemm_types", None)
+    sys.modules.pop("tllm_linear_lite.ops.gemm.types", None)
 
-    module_path = package_root / "nvfp4_autotune.py"
+    module_path = package_root / "ops" / "gemm" / "nvfp4" / "autotune.py"
     spec = importlib.util.spec_from_file_location(
         "nvfp4_autotune_under_test",
         module_path,
@@ -62,6 +62,9 @@ def _load_autotune_module() -> tuple[ModuleType, SimpleNamespace]:
 
 class Nvfp4AutotuneTests(unittest.TestCase):
     def setUp(self) -> None:
+        modules_patch = patch.dict(sys.modules)
+        modules_patch.start()
+        self.addCleanup(modules_patch.stop)
         self.module, self.fake_cuda = _load_autotune_module()
 
     def _key(

@@ -52,8 +52,8 @@ import torch
 from torch import nn
 
 import tllm_linear_lite  # noqa: F401
-from tllm_linear_lite.cutedsl import IS_CUTLASS_DSL_AVAILABLE
-from tllm_linear_lite.nvfp4_gemm import nvfp4_gemm
+from tllm_linear_lite.ops.gemm.nvfp4.backends.cutedsl import IS_CUTLASS_DSL_AVAILABLE
+from tllm_linear_lite.ops.gemm.nvfp4 import nvfp4_gemm
 
 # ============================================================================
 # Test shapes (typical LLM inference shapes)

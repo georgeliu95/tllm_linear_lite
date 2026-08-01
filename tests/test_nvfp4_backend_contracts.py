@@ -28,6 +28,9 @@ class _FakeTensor:
 
 def _load_nvfp4_gemm_module() -> tuple[ModuleType, _FakeDtype]:
     package_root = Path(__file__).parents[1] / "tllm_linear_lite"
+    for name in tuple(sys.modules):
+        if name.startswith("tllm_linear_lite.ops."):
+            sys.modules.pop(name)
     fake_bfloat16 = _FakeDtype()
     fake_torch = ModuleType("torch")
     fake_torch.Tensor = _FakeTensor
@@ -43,16 +46,9 @@ def _load_nvfp4_gemm_module() -> tuple[ModuleType, _FakeDtype]:
 
     fake_package = ModuleType("tllm_linear_lite")
     fake_package.__path__ = [str(package_root)]
-    fake_cutedsl = ModuleType("tllm_linear_lite.cutedsl")
-    fake_cutedsl.__path__ = [str(package_root / "cutedsl")]
-    fake_cutedsl.IS_CUTLASS_DSL_AVAILABLE = False
     sys.modules["torch"] = fake_torch
     sys.modules["tllm_linear_lite"] = fake_package
-    sys.modules["tllm_linear_lite.cutedsl"] = fake_cutedsl
-    sys.modules.pop("tllm_linear_lite.nvfp4_autotune", None)
-    sys.modules.pop("tllm_linear_lite.nvfp4_cutedsl_runtime", None)
-
-    module_path = package_root / "nvfp4_gemm.py"
+    module_path = package_root / "ops" / "gemm" / "nvfp4" / "api.py"
     spec = importlib.util.spec_from_file_location(
         "nvfp4_gemm_backend_contracts_under_test",
         module_path,
@@ -68,7 +64,11 @@ def _load_trtllm_gen_adapter() -> ModuleType:
     module_path = (
         Path(__file__).parents[1]
         / "tllm_linear_lite"
-        / "trtllm_gen_gemm.py"
+        / "ops"
+        / "gemm"
+        / "nvfp4"
+        / "backends"
+        / "trtllm_gen.py"
     )
     spec = importlib.util.spec_from_file_location(
         "trtllm_gen_gemm_contracts_under_test",
@@ -82,6 +82,11 @@ def _load_trtllm_gen_adapter() -> ModuleType:
 
 
 class Nvfp4BackendContractTests(unittest.TestCase):
+    def setUp(self) -> None:
+        modules_patch = patch.dict(sys.modules)
+        modules_patch.start()
+        self.addCleanup(modules_patch.stop)
+
     def test_heuristic_is_the_default_backend_name(self) -> None:
         # Given
         module, _bfloat16 = _load_nvfp4_gemm_module()
@@ -93,7 +98,7 @@ class Nvfp4BackendContractTests(unittest.TestCase):
 
         # Then
         self.assertEqual(default_backend, "heuristic")
-        self.assertIn("heuristic", module._BACKENDS)
+        self.assertIn("heuristic", module.NVFP4_GEMM_BACKENDS)
 
     def test_explicit_heuristic_runs_the_static_policy(self) -> None:
         # Given
@@ -109,15 +114,16 @@ class Nvfp4BackendContractTests(unittest.TestCase):
         )
 
         # When
-        actual = module.nvfp4_gemm(
-            act,
-            weight,
-            act_sf,
-            weight_sf,
-            alpha,
-            output_dtype=bfloat16,
-            backend="heuristic",
-        )
+        with patch.object(module, "IS_CUTLASS_DSL_AVAILABLE", False):
+            actual = module.nvfp4_gemm(
+                act,
+                weight,
+                act_sf,
+                weight_sf,
+                alpha,
+                output_dtype=bfloat16,
+                backend="heuristic",
+            )
 
         # Then
         self.assertIs(actual, expected)
@@ -188,7 +194,7 @@ class Nvfp4BackendContractTests(unittest.TestCase):
             (64, 128, 256),
         )
         self.assertEqual(key.output_dtype, "bfloat16")
-        self.assertIn("autotune", module._BACKENDS)
+        self.assertIn("autotune", module.NVFP4_GEMM_BACKENDS)
 
     def test_explicit_trtllm_gen_delegates(self) -> None:
         module, bfloat16 = _load_nvfp4_gemm_module()
@@ -202,7 +208,7 @@ class Nvfp4BackendContractTests(unittest.TestCase):
 
         with patch.object(
             module,
-            "trtllm_gen_nvfp4_gemm",
+            "run_trtllm_gen",
             return_value=expected,
         ) as run_trtllm_gen:
             actual = module.nvfp4_gemm(
@@ -218,17 +224,16 @@ class Nvfp4BackendContractTests(unittest.TestCase):
 
         self.assertIs(actual, expected)
         run_trtllm_gen.assert_called_once()
-        operands, actual_dtype, actual_bias = (
-            run_trtllm_gen.call_args.args
-        )
+        request = run_trtllm_gen.call_args.args[0]
+        operands = request.operands
         self.assertIs(operands.act_fp4, act)
         self.assertIs(operands.weight_fp4, weight)
         self.assertIs(operands.act_sf, act_sf)
         self.assertIs(operands.weight_sf, weight_sf)
         self.assertIs(operands.alpha, alpha)
-        self.assertIs(actual_dtype, bfloat16)
-        self.assertIs(actual_bias, bias)
-        self.assertIn("trtllm_gen", module._BACKENDS)
+        self.assertIs(request.output_dtype, bfloat16)
+        self.assertIs(request.bias, bias)
+        self.assertIn("trtllm_gen", module.NVFP4_GEMM_BACKENDS)
 
     def test_trtllm_gen_adapter_calls_op_and_adds_bias_once(self) -> None:
         _, bfloat16 = _load_nvfp4_gemm_module()
@@ -252,7 +257,7 @@ class Nvfp4BackendContractTests(unittest.TestCase):
             trtllm_gen_fp4_gemm
         )
         adapter = _load_trtllm_gen_adapter()
-        operands = adapter.Nvfp4GemmOperands(
+        operands = SimpleNamespace(
             act_fp4=act,
             weight_fp4=weight,
             act_sf=act_sf,
@@ -260,10 +265,12 @@ class Nvfp4BackendContractTests(unittest.TestCase):
             alpha=alpha,
         )
 
-        actual = adapter.trtllm_gen_nvfp4_gemm(
-            operands,
-            bfloat16,
-            bias,
+        actual = adapter.run(
+            SimpleNamespace(
+                operands=operands,
+                output_dtype=bfloat16,
+                bias=bias,
+            ),
         )
 
         self.assertIs(actual, out)

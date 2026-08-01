@@ -45,12 +45,12 @@ from benchmark_sm121_nvfp4_matrix import (
     make_benchmark_operands,
     production_shapes,
 )
-from tllm_linear_lite.cutedsl.sm121_config import (
+from tllm_linear_lite.ops.gemm.nvfp4.backends.cutedsl.sm121_config import (
     DEFAULT_SM121_TACTICS,
     SM121_NVFP4_CROSS_ATTENTION_TACTIC,
     SM121_NVFP4_SMALL_M_TACTIC,
 )
-from tllm_linear_lite.cutedsl.sm121_runner import Sm121NVFP4Runner
+from tllm_linear_lite.ops.gemm.nvfp4.backends.cutedsl.sm121_runner import Sm121NVFP4Runner
 from tllm_linear_lite.sm121_version_lock import (
     collect_runtime_evidence,
     validate_lock,

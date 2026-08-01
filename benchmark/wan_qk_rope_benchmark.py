@@ -8,7 +8,7 @@ import statistics
 
 import torch
 
-from tllm_linear_lite.wan_qk_rope import (
+from tllm_linear_lite.layers.elementwise.wan_qk_rope import (
     apply_prepared_wan_qk_rotary_embedding,
     prepare_wan_rotary_embedding,
 )

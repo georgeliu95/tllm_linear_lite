@@ -19,6 +19,10 @@ def _load_config_module() -> ModuleType:
     module_path = (
         Path(__file__).parents[1]
         / "tllm_linear_lite"
+        / "ops"
+        / "gemm"
+        / "nvfp4"
+        / "backends"
         / "cutedsl"
         / "sm121_config.py"
     )
@@ -48,6 +52,9 @@ def _load_nvfp4_gemm_module(
     monkeypatch: pytest.MonkeyPatch,
 ) -> tuple[ModuleType, list[str], _FakeDtype]:
     package_root = Path(__file__).parents[1] / "tllm_linear_lite"
+    for name in tuple(sys.modules):
+        if name == "tllm_linear_lite.ops" or name.startswith("tllm_linear_lite.ops."):
+            monkeypatch.delitem(sys.modules, name, raising=False)
     fake_bfloat16 = _FakeDtype()
     native_calls: list[str] = []
 
@@ -82,20 +89,54 @@ def _load_nvfp4_gemm_module(
 
     fake_package = ModuleType("tllm_linear_lite")
     fake_package.__path__ = [str(package_root)]
-    fake_cutedsl = ModuleType("tllm_linear_lite.cutedsl")
-    fake_cutedsl.__path__ = [str(package_root / "cutedsl")]
+    fake_ops = ModuleType("tllm_linear_lite.ops")
+    fake_ops.__path__ = [str(package_root / "ops")]
+    fake_gemm = ModuleType("tllm_linear_lite.ops.gemm")
+    fake_gemm.__path__ = [str(package_root / "ops" / "gemm")]
+    fake_nvfp4 = ModuleType("tllm_linear_lite.ops.gemm.nvfp4")
+    fake_nvfp4.__path__ = [str(package_root / "ops" / "gemm" / "nvfp4")]
+    fake_backends = ModuleType("tllm_linear_lite.ops.gemm.nvfp4.backends")
+    fake_backends.__path__ = [str(package_root / "ops" / "gemm" / "nvfp4" / "backends")]
+    fake_cutedsl = ModuleType("tllm_linear_lite.ops.gemm.nvfp4.backends.cutedsl")
+    fake_cutedsl.__path__ = [
+        str(package_root / "ops" / "gemm" / "nvfp4" / "backends" / "cutedsl")
+    ]
     fake_cutedsl.IS_CUTLASS_DSL_AVAILABLE = True
+    fake_cutedsl.supports = lambda shape, dtype, sm_version, *, available=True: (
+        available
+        and dtype is fake_bfloat16
+        and shape.k % 32 == 0
+        and sm_version in {100, 103, 120, 121}
+    )
+    fake_cutedsl.run = lambda _request, *, sm_version=None: _FakeTensor((39_000, 5120))
+    fake_package.ops = fake_ops
+    fake_ops.gemm = fake_gemm
+    fake_gemm.nvfp4 = fake_nvfp4
+    fake_nvfp4.backends = fake_backends
+    fake_backends.cutedsl = fake_cutedsl
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
     monkeypatch.setitem(sys.modules, "tllm_linear_lite", fake_package)
-    monkeypatch.setitem(sys.modules, "tllm_linear_lite.cutedsl", fake_cutedsl)
-    monkeypatch.delitem(
-        sys.modules, "tllm_linear_lite.nvfp4_autotune", raising=False
+    monkeypatch.setitem(sys.modules, "tllm_linear_lite.ops", fake_ops)
+    monkeypatch.setitem(sys.modules, "tllm_linear_lite.ops.gemm", fake_gemm)
+    monkeypatch.setitem(sys.modules, "tllm_linear_lite.ops.gemm.nvfp4", fake_nvfp4)
+    monkeypatch.setitem(
+        sys.modules,
+        "tllm_linear_lite.ops.gemm.nvfp4.backends",
+        fake_backends,
+    )
+    monkeypatch.setitem(
+        sys.modules, "tllm_linear_lite.ops.gemm.nvfp4.backends.cutedsl", fake_cutedsl
     )
     monkeypatch.delitem(
-        sys.modules, "tllm_linear_lite.nvfp4_cutedsl_runtime", raising=False
+        sys.modules, "tllm_linear_lite.ops.gemm.nvfp4.autotune", raising=False
+    )
+    monkeypatch.delitem(
+        sys.modules,
+        "tllm_linear_lite.ops.gemm.nvfp4.backends.cutedsl.runtime",
+        raising=False,
     )
 
-    module_path = package_root / "nvfp4_gemm.py"
+    module_path = package_root / "ops" / "gemm" / "nvfp4" / "api.py"
     spec = importlib.util.spec_from_file_location("nvfp4_gemm_under_test", module_path)
     if spec is None or spec.loader is None:
         raise ModuleLoadError(f"Cannot load module spec from {module_path}")
@@ -187,18 +228,18 @@ def test_forced_cutedsl_on_sm121_never_falls_back_to_native_backend(
     expected = _FakeTensor((39_000, 5120))
     cutedsl_calls: list[tuple[int, int, int, int]] = []
 
-    def run_cutedsl(request) -> _FakeTensor:
+    def run_cutedsl(request, *, sm_version=None) -> _FakeTensor:
         cutedsl_calls.append(
             (
                 request.shape.m,
                 request.shape.n,
                 request.shape.k,
-                request.sm_version,
+                sm_version,
             ),
         )
         return expected
 
-    monkeypatch.setattr(module, "_run_cutedsl", run_cutedsl)
+    monkeypatch.setattr(module, "run_cutedsl", run_cutedsl)
 
     # When the caller explicitly requests the CuTe DSL backend.
     actual = module.nvfp4_gemm(
@@ -255,25 +296,29 @@ def test_cutedsl_runtime_cache_isolated_by_device_and_architecture(
         def run(self, *_args: _FakeTensor) -> str:
             return "sm121"
 
-    tuner_module = ModuleType("tllm_linear_lite.cutedsl.tuner")
+    tuner_module = ModuleType("tllm_linear_lite.ops.gemm.nvfp4.backends.cutedsl.tuner")
     tuner_module.SimpleTuner = FakeTuner
-    datacenter_module = ModuleType("tllm_linear_lite.cutedsl.runner")
+    datacenter_module = ModuleType(
+        "tllm_linear_lite.ops.gemm.nvfp4.backends.cutedsl.runner"
+    )
     datacenter_module.CuteDSLNVFP4Runner = FakeDatacenterRunner
-    sm121_module = ModuleType("tllm_linear_lite.cutedsl.sm121_runner")
+    sm121_module = ModuleType(
+        "tllm_linear_lite.ops.gemm.nvfp4.backends.cutedsl.sm121_runner"
+    )
     sm121_module.Sm121NVFP4Runner = FakeSm121Runner
     monkeypatch.setitem(
         sys.modules,
-        "tllm_linear_lite.cutedsl.tuner",
+        "tllm_linear_lite.ops.gemm.nvfp4.backends.cutedsl.tuner",
         tuner_module,
     )
     monkeypatch.setitem(
         sys.modules,
-        "tllm_linear_lite.cutedsl.runner",
+        "tllm_linear_lite.ops.gemm.nvfp4.backends.cutedsl.runner",
         datacenter_module,
     )
     monkeypatch.setitem(
         sys.modules,
-        "tllm_linear_lite.cutedsl.sm121_runner",
+        "tllm_linear_lite.ops.gemm.nvfp4.backends.cutedsl.sm121_runner",
         sm121_module,
     )
     monkeypatch.setattr(
@@ -282,25 +327,26 @@ def test_cutedsl_runtime_cache_isolated_by_device_and_architecture(
         lambda: current_device[0],
     )
 
-    operands = module.Nvfp4GemmOperands(
+    runtime = module._cutedsl_runtime
+    operands = runtime.Nvfp4GemmOperands(
         *tuple(_FakeTensor((1,)) for _ in range(5)),
     )
-    shape = module.Nvfp4GemmShape(1, 32, 32)
-    request_100 = module.Nvfp4CuteDslRequest(
+    shape = runtime.Nvfp4GemmShape(1, 32, 32)
+    request_100 = runtime.Nvfp4CuteDslRequest(
         operands=operands,
         shape=shape,
         sm_version=100,
     )
-    request_121 = module.Nvfp4CuteDslRequest(
+    request_121 = runtime.Nvfp4CuteDslRequest(
         operands=operands,
         shape=shape,
         sm_version=121,
     )
-    first = module._run_cutedsl(request_100)
+    first = runtime.run_cutedsl(request_100)
     current_device[0] = 1
-    second = module._run_cutedsl(request_121)
+    second = runtime.run_cutedsl(request_121)
     current_device[0] = 0
-    third = module._run_cutedsl(request_100)
+    third = runtime.run_cutedsl(request_100)
 
     assert (first, second, third) == ("datacenter", "sm121", "datacenter")
     assert created == [("datacenter", 0), ("sm121", 1)]

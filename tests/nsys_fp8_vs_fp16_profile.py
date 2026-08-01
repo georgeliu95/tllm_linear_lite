@@ -40,13 +40,13 @@ from dataclasses import asdict, dataclass
 import torch
 import torch.nn.functional as F
 
-from tllm_linear_lite.fp8_blockscale_gemm import (
+from tllm_linear_lite.ops.gemm.fp8_blockscale import (
     fp8_blockscale_gemm,
     required_sf_layout,
     resolve_backend,
 )
-from tllm_linear_lite.fp8_blockscale_linear import FP8BlockScaleDynamicLinear
-from tllm_linear_lite.quantize.fp8_blockscale import fp8_blockscale_quantize_act
+from tllm_linear_lite.layers.linear.fp8_blockscale_dynamic_linear import FP8BlockScaleDynamicLinear
+from tllm_linear_lite.ops.quantize.fp8_blockscale import fp8_blockscale_quantize_act
 
 
 @dataclass(frozen=True)

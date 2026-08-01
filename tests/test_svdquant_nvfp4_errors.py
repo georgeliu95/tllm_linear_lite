@@ -8,9 +8,10 @@ from pathlib import Path
 _MODULE_PATH = (
     Path(__file__).parents[1]
     / "tllm_linear_lite"
-    / "cutedsl"
-    / "svdquant"
-    / "_errors.py"
+    / "ops"
+    / "fused"
+    / "svdquant_nvfp4"
+    / "errors.py"
 )
 _SPEC = importlib.util.spec_from_file_location(
     "svdquant_nvfp4_errors_under_test",
@@ -30,6 +31,41 @@ UnsupportedTwoCtaShapeError = _MODULE.UnsupportedTwoCtaShapeError
 
 
 class SVDQuantNVFP4ErrorTests(unittest.TestCase):
+    def test_supported_shape_contract_accepts_the_runtime_tiles(self) -> None:
+        # Given
+        input_features = 512
+        output_features = 256
+        rank = 32
+
+        # When
+        _MODULE.validate_svdquant_nvfp4_shape(
+            input_features,
+            output_features,
+            rank,
+        )
+
+        # Then no exception is raised.
+
+    def test_supported_shape_contract_rejects_a_partial_input_tile(self) -> None:
+        # Given
+        input_features = 272
+
+        # When
+        with self.assertRaises(InputFeatureAlignmentError):
+            _MODULE.validate_svdquant_nvfp4_shape(input_features, 256, 32)
+
+        # Then the typed alignment error crosses the shared host boundary.
+
+    def test_supported_shape_contract_rejects_a_partial_output_tile(self) -> None:
+        # Given
+        output_features = 192
+
+        # When
+        with self.assertRaises(OutputFeatureAlignmentError):
+            _MODULE.validate_svdquant_nvfp4_shape(512, output_features, 32)
+
+        # Then the typed alignment error crosses the shared host boundary.
+
     def test_two_cta_error_preserves_value_error_contract(self) -> None:
         # Given
         error = UnsupportedTwoCtaShapeError(

@@ -11,6 +11,7 @@ dist/
 *.log
 artifacts/
 logs/
+.omo/
 
 # RLCR loop state and generated validation output
 .humanize/

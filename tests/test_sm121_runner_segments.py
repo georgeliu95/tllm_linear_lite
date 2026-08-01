@@ -21,10 +21,20 @@ def _load_runner_module() -> Any:
 
     fake_package = ModuleType("tllm_linear_lite")
     fake_package.__path__ = [str(package_root)]
-    fake_cutedsl = ModuleType("tllm_linear_lite.cutedsl")
-    fake_cutedsl.__path__ = [str(package_root / "cutedsl")]
-    module_path = package_root / "cutedsl" / "sm121_runner.py"
-    module_name = "tllm_linear_lite.cutedsl.sm121_runner_under_test"
+    fake_cutedsl = ModuleType("tllm_linear_lite.ops.gemm.nvfp4.backends.cutedsl")
+    fake_cutedsl.__path__ = [
+        str(package_root / "ops" / "gemm" / "nvfp4" / "backends" / "cutedsl")
+    ]
+    module_path = (
+        package_root
+        / "ops"
+        / "gemm"
+        / "nvfp4"
+        / "backends"
+        / "cutedsl"
+        / "sm121_runner.py"
+    )
+    module_name = "tllm_linear_lite.ops.gemm.nvfp4.backends.cutedsl.sm121_runner_under_test"
     spec = importlib.util.spec_from_file_location(
         module_name,
         module_path,
@@ -35,7 +45,7 @@ def _load_runner_module() -> Any:
     injected_modules = {
         "torch": fake_torch,
         "tllm_linear_lite": fake_package,
-        "tllm_linear_lite.cutedsl": fake_cutedsl,
+        "tllm_linear_lite.ops.gemm.nvfp4.backends.cutedsl": fake_cutedsl,
         module_name: module,
     }
     with patch.dict(sys.modules, injected_modules):

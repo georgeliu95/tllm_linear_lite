@@ -20,12 +20,12 @@ import pytest
 import torch
 
 import tllm_linear_lite  # noqa: F401 -- loads the extension
-from tllm_linear_lite.nvfp4_autotune import (
+from tllm_linear_lite.ops.gemm.nvfp4.autotune import (
     clear_nvfp4_autotune_cache,
     get_nvfp4_autotune_selections,
 )
-from tllm_linear_lite.nvfp4_gemm import nvfp4_gemm
-from tllm_linear_lite.nvfp4_linear import NVFP4DynamicLinear
+from tllm_linear_lite.ops.gemm.nvfp4 import nvfp4_gemm
+from tllm_linear_lite.layers.linear.nvfp4_dynamic_linear import NVFP4DynamicLinear
 
 
 def _sm_version() -> int:

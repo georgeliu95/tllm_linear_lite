@@ -25,8 +25,13 @@ tests/
 ├── test_nvfp4_linear_quantization_policy.py # DynamicLinear quantization policy
 ├── test_nvfp4_linear.py    # NVFP4DynamicLinear: end-to-end correctness
 ├── test_fp8_blockscale_quantize.py  # FP8 1x128 / 128x128 quantize correctness
-├── test_fp8_blockscale_gemm.py      # FP8 block-scale GEMM + auto dispatch policy
+├── test_fp8_blockscale_dispatch.py  # FP8 backend capability and dispatch policy
+├── test_fp8_blockscale_gemm.py      # FP8 block-scale GEMM numerical correctness
 ├── test_fp8_blockscale_linear.py    # FP8BlockScaleDynamicLinear end-to-end correctness
+├── test_svdquant_fp8_linear.py      # SVDQuant FP8 core + module/state behavior
+├── test_svdquant_fp8_accuracy.py    # Low-rank and smoothing accuracy benefits
+├── test_svdquant_fp8_backends.py    # SM89/SM90 backend coverage
+├── test_svdquant_fp8_conversion.py  # Model conversion and calibration
 └── test_fouroversix/       # fouroversix integration example (has its own README)
 ```
 
@@ -452,29 +457,45 @@ python -m pytest tests/test_fp8_blockscale_quantize.py -v
 
 ---
 
-## test_fp8_blockscale_gemm.py
+## test_fp8_blockscale_gemm.py and test_fp8_blockscale_dispatch.py
 
-FP8 block-scale GEMM correctness and dispatch policy tests. The test quantizes
-BF16 inputs, runs the selected FP8 backend, dequantizes the FP8 operands, and
-compares against an FP32 reference matmul.
+The GEMM suite quantizes BF16 inputs, runs the selected FP8 backend,
+dequantizes the operands, and compares against an FP32 reference matmul. The
+dispatch suite separately verifies hardware, shape, dtype, and build-gate
+selection policy without conflating it with numerical kernel correctness.
 
 ### Coverage
 
 | Test | When it runs | What it checks |
 |------|--------------|---------------|
-| cuBLASLt GEMM | any supported SM | `cublaslt` output matches FP32 reference within tolerance |
-| output dtype | any supported SM | `cublaslt` supports FP16, BF16, and FP32 outputs |
+| cuBLASLt GEMM | SM90 only | `cublaslt` output matches FP32 reference within tolerance |
+| output dtype | SM90 only | `cublaslt` supports FP16, BF16, and FP32 outputs |
 | auto dispatch | any supported SM | `auto` output matches the explicitly resolved backend |
 | SM89 backend | SM89 only | `sm89` output matches FP32 reference |
 | deep_gemm backend | SM90 only | `deep_gemm` output matches FP32 reference |
-| resolver policy | no target GPU required | SM90 small-M falls back to `cublaslt`; SM90 large-M BF16 uses `deep_gemm`; FP16 output falls back to `cublaslt`; SM89 falls back to `cublaslt` when `N%128!=0` |
+| resolver policy | no target GPU required | SM90 small-M falls back to `cublaslt`; SM90 large-M BF16 uses `deep_gemm`; FP16 output uses `cublaslt` on SM90; SM89 uses `sm89` for supported BF16 shapes and rejects unsupported shapes |
 | unknown backend | any supported SM | an unknown backend name raises `ValueError` |
 | trtllm_gen backend | SM100/103 + gate-on build | covered in `tests/test_fp8_blackwell_trtllm_gen.py` (build/hardware-gated) |
 
 ### Example
 
 ```bash
-python -m pytest tests/test_fp8_blockscale_gemm.py -v
+python -m pytest tests/test_fp8_blockscale_gemm.py tests/test_fp8_blockscale_dispatch.py -v
+```
+
+---
+
+## SVDQuant FP8 Linear suites
+
+SVDQuant FP8 coverage is split by functional responsibility: algebra and
+module state (`test_svdquant_fp8_linear.py`), low-rank/smoothing accuracy
+benefits (`test_svdquant_fp8_accuracy.py`), GEMM backend behavior
+(`test_svdquant_fp8_backends.py`), and model conversion/calibration
+(`test_svdquant_fp8_conversion.py`). This keeps the layer contract separate
+from the quantize/GEMM implementation details it composes.
+
+```bash
+python -m pytest tests/test_svdquant_fp8_*.py -v
 ```
 
 ---
@@ -491,7 +512,7 @@ End-to-end correctness tests for `FP8BlockScaleDynamicLinear`.
 | N-D input | 3-D input reshapes through the module correctly |
 | state_dict | Save/load preserves output bit-exactly |
 | backend parity | Explicit `sm89`, `deep_gemm`, and `cublaslt` backends match `nn.Linear` on supported SMs |
-| FP16 auto | FP16 Linear with `gemm_backend="auto"` uses a supported backend instead of BF16-only specialized backends |
+| FP16 auto | FP16 Linear with `gemm_backend="auto"` uses cuBLASLt on SM90 and rejects architectures without an FP16-capable backend |
 
 ### Example
 

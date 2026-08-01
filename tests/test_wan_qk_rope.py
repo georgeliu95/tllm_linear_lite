@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 from pathlib import Path
+import sys
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
 CUDA_SOURCE = ROOT / "elementwise" / "wan_qk_rope_op.cu"
-PYTHON_API = ROOT / "tllm_linear_lite" / "wan_qk_rope.py"
+PYTHON_API = (
+    ROOT / "tllm_linear_lite" / "layers" / "elementwise" / "wan_qk_rope.py"
+)
+OPS_API = (
+    ROOT / "tllm_linear_lite" / "ops" / "elementwise" / "wan_qk_rope.py"
+)
 
 
 class WanQKRopeSourceContractTest(unittest.TestCase):
@@ -38,24 +44,32 @@ class WanQKRopeSourceContractTest(unittest.TestCase):
             init_source,
         )
 
-    def test_public_api_owns_cache_preparation_and_kernel_call(self) -> None:
+    def test_layer_api_owns_cache_preparation_and_delegates_to_op(self) -> None:
         self.assertTrue(PYTHON_API.is_file())
+        self.assertTrue(OPS_API.is_file())
         source = PYTHON_API.read_text(encoding="utf-8")
+        op_source = OPS_API.read_text(encoding="utf-8")
 
         self.assertIn("class WanRotaryEmbedding", source)
         self.assertIn("def prepare_wan_rotary_embedding(", source)
         self.assertIn("def get_cached_wan_rotary_embedding(", source)
         self.assertIn("def apply_wan_qk_rotary_embedding(", source)
-        self.assertIn("torch.ops.tllm_linear_lite.wan_qk_rope(", source)
+        self.assertIn("from tllm_linear_lite.ops.elementwise.wan_qk_rope import", source)
+        self.assertIn("torch.ops.tllm_linear_lite.wan_qk_rope(", op_source)
         self.assertNotIn("flashinfer", source.lower())
 
 
 class WanQKRopeCudaTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
+        cached_torch = sys.modules.get("torch")
+        if cached_torch is not None and not hasattr(cached_torch, "__version__"):
+            for name in tuple(sys.modules):
+                if name == "torch" or name.startswith("torch."):
+                    sys.modules.pop(name, None)
         try:
             import torch
-            from tllm_linear_lite import wan_qk_rope
+            from tllm_linear_lite.layers.elementwise import wan_qk_rope
         except (ImportError, ModuleNotFoundError) as error:
             raise unittest.SkipTest(
                 f"built tllm_linear_lite CUDA extension is unavailable: {error}"

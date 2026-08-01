@@ -52,9 +52,9 @@ import torch
 from torch import nn
 
 import tllm_linear_lite  # noqa: F401
-from tllm_linear_lite.cutedsl import IS_CUTLASS_DSL_AVAILABLE
-from tllm_linear_lite.nvfp4_linear import NVFP4DynamicLinear
-from tllm_linear_lite.quantize import FOUROVERSIX_AVAILABLE
+from tllm_linear_lite.ops.gemm.nvfp4.backends.cutedsl import IS_CUTLASS_DSL_AVAILABLE
+from tllm_linear_lite.layers.linear.nvfp4_dynamic_linear import NVFP4DynamicLinear
+from tllm_linear_lite.ops.quantize import FOUROVERSIX_AVAILABLE
 
 # ============================================================================
 # Test shapes
@@ -171,7 +171,7 @@ def check_correctness(
 # ============================================================================
 
 
-def test_from_linear_buffers(dtype: torch.dtype) -> dict[str, Any]:
+def check_from_linear_buffers(dtype: torch.dtype) -> dict[str, Any]:
     """Verify that from_linear produces buffers with correct shapes/dtypes.
 
     Args:
@@ -207,7 +207,7 @@ def test_from_linear_buffers(dtype: torch.dtype) -> dict[str, Any]:
     return result
 
 
-def test_nd_input(dtype: torch.dtype) -> dict[str, Any]:
+def check_nd_input(dtype: torch.dtype) -> dict[str, Any]:
     """Verify that 3-D input [..., K] -> [..., N] matches nn.Linear.
 
     Args:
@@ -246,7 +246,7 @@ def test_nd_input(dtype: torch.dtype) -> dict[str, Any]:
     return result
 
 
-def test_state_dict_roundtrip(dtype: torch.dtype) -> dict[str, Any]:
+def check_state_dict_roundtrip(dtype: torch.dtype) -> dict[str, Any]:
     """Save state_dict, load into fresh module, verify identical output.
 
     Args:
@@ -291,7 +291,7 @@ def test_state_dict_roundtrip(dtype: torch.dtype) -> dict[str, Any]:
     return result
 
 
-def test_zero_input() -> dict[str, Any]:
+def check_zero_input() -> dict[str, Any]:
     """Verify that all-zero activation produces finite output.
 
     Returns:
@@ -321,7 +321,7 @@ def test_zero_input() -> dict[str, Any]:
     return result
 
 
-def test_heuristic_no_cuda_core() -> dict[str, Any]:
+def check_heuristic_no_cuda_core() -> dict[str, Any]:
     """Verify heuristic GEMM does not select cuda_core for decode shapes.
 
     Returns:
@@ -353,7 +353,7 @@ def test_heuristic_no_cuda_core() -> dict[str, Any]:
 # ============================================================================
 
 
-def test_fouroversix_correctness(
+def check_fouroversix_correctness(
     m: int, n: int, k: int, dtype: torch.dtype, scale_rule: str,
 ) -> dict[str, Any]:
     """Check fouroversix quant_backend correctness.
@@ -423,7 +423,7 @@ def test_fouroversix_correctness(
     return result
 
 
-def test_fouroversix_unavailable() -> dict[str, Any]:
+def check_fouroversix_unavailable() -> dict[str, Any]:
     """Verify that quant_backend='fouroversix' raises ImportError when unavailable.
 
     Returns:
@@ -614,18 +614,18 @@ def benchmark_linear(
         warmup: Warmup iterations.
         repeat: Timed iterations.
     """
-    from tllm_linear_lite.amax import cuda_prologue
-    from tllm_linear_lite.nvfp4_gemm import nvfp4_gemm
-    from tllm_linear_lite.quantize import (
+    from tllm_linear_lite.ops.amax import cuda_prologue
+    from tllm_linear_lite.ops.gemm.nvfp4 import nvfp4_gemm
+    from tllm_linear_lite.ops.quantize import (
         _FOUROVERSIX_QUANT_RANGE as _fqr,
     )
-    from tllm_linear_lite.quantize import (
+    from tllm_linear_lite.ops.quantize import (
         _SCALE_RULE_MAP as _srm,
     )
-    from tllm_linear_lite.quantize import (
+    from tllm_linear_lite.ops.quantize import (
         _TLLM_QUANT_RANGE as _tqr,
     )
-    from tllm_linear_lite.quantize import (
+    from tllm_linear_lite.ops.quantize import (
         fp4_quantize as _fp4_quantize,
     )
 
@@ -856,28 +856,28 @@ def main():
         print("\n--- Structural tests ---")
 
         print("  from_linear buffers ...", end="", flush=True)
-        r = test_from_linear_buffers(dtype)
+        r = check_from_linear_buffers(dtype)
         all_results.append(r)
         print(f" [{r['status']}]")
 
         print("  N-D input (2,17,K) ...", end="", flush=True)
-        r = test_nd_input(dtype)
+        r = check_nd_input(dtype)
         all_results.append(r)
         note = r.get("note", "")
         print(f" [{r['status']}] {note}")
 
         print("  state_dict round-trip ...", end="", flush=True)
-        r = test_state_dict_roundtrip(dtype)
+        r = check_state_dict_roundtrip(dtype)
         all_results.append(r)
         print(f" [{r['status']}]")
 
         print("  zero input ...", end="", flush=True)
-        r = test_zero_input()
+        r = check_zero_input()
         all_results.append(r)
         print(f" [{r['status']}]")
 
         print("  heuristic != cuda_core ...", end="", flush=True)
-        r = test_heuristic_no_cuda_core()
+        r = check_heuristic_no_cuda_core()
         all_results.append(r)
         print(f" [{r['status']}]")
 
@@ -890,13 +890,13 @@ def main():
                 for m, n, k in fox_shapes:
                     for rule in fox_rules:
                         print(f"  ({m},{n},{k}) rule={rule} ...", end="", flush=True)
-                        r = test_fouroversix_correctness(m, n, k, dtype, rule)
+                        r = check_fouroversix_correctness(m, n, k, dtype, rule)
                         all_results.append(r)
                         cos = f"{r['cosine_sim']:.4f}" if isinstance(r.get('cosine_sim'), float) and not math.isnan(r['cosine_sim']) else "NaN"
                         print(f" [{r['status']}] cos={cos}")
             else:
                 print("  [SKIP] fouroversix not installed")
-                r = test_fouroversix_unavailable()
+                r = check_fouroversix_unavailable()
                 all_results.append(r)
                 print(f"  unavailable guard ... [{r['status']}]")
 

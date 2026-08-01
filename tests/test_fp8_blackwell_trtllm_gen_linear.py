@@ -32,8 +32,8 @@ import torch
 import torch.nn as nn
 
 import tllm_linear_lite  # noqa: F401 -- loads _C.so
-from tllm_linear_lite.fp8_blockscale_linear import FP8BlockScaleDynamicLinear
-from tllm_linear_lite.svdquant_fp8_linear import SVDQuantFP8BlockScaleLinear
+from tllm_linear_lite.layers.linear.fp8_blockscale_dynamic_linear import FP8BlockScaleDynamicLinear
+from tllm_linear_lite.layers.linear.svdquant_fp8_blockscale_linear import SVDQuantFP8BlockScaleLinear
 
 _OP_NAME = "trtllm_gen_fp8_blockscale_gemm"
 

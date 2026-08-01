@@ -36,8 +36,8 @@ import pytest
 import torch
 
 import tllm_linear_lite  # noqa: F401 -- loads _C.so
-from tllm_linear_lite.fp8_blockscale_gemm import fp8_blockscale_gemm, required_sf_layout
-from tllm_linear_lite.quantize.fp8_blockscale import (
+from tllm_linear_lite.ops.gemm.fp8_blockscale import fp8_blockscale_gemm, required_sf_layout
+from tllm_linear_lite.ops.quantize.fp8_blockscale import (
     fp8_blockscale_quantize_act,
     fp8_blockscale_quantize_weight,
 )

@@ -40,7 +40,7 @@ from setuptools import find_packages, setup
 from setuptools.command.build_py import build_py as _build_py
 from torch.utils.cpp_extension import CUDA_HOME, BuildExtension, CUDAExtension
 
-from build_support.build_modes import parse_cuda_version
+from build_support.build_modes import default_cuda_architectures, parse_cuda_version
 
 
 @dataclass(slots=True)  # noqa: MUTABLE_OK -- BaseException mutates traceback state.
@@ -238,16 +238,9 @@ cxx_flags.extend(trtllm_gen_cxx_flags)
 # used in FP4 kernels (e2m1 conversion PTX, __nv_fp8_e8m0, etc.).
 # The "a" suffix means architecture-specific (non-forward-compatible).
 if "TORCH_CUDA_ARCH_LIST" not in os.environ:
-    _archs = ["8.9", "9.0"]
-    if enable_fp4:
-        _archs += ["10.0a", "12.0a"]
-    if enable_trtllm_gen:
-        # Blackwell server SMs so the .cu device kernels (e.g. the FP8 quantizer)
-        # run on B200 (sm_100) / GB300 (sm_103) when this backend is enabled.
-        for _a in ("10.0a", "10.3a"):
-            if _a not in _archs:
-                _archs.append(_a)
-    os.environ["TORCH_CUDA_ARCH_LIST"] = ";".join(_archs)
+    os.environ["TORCH_CUDA_ARCH_LIST"] = ";".join(
+        default_cuda_architectures(enable_fp4, enable_trtllm_gen)
+    )
 
 # Include paths.
 # GEMM_DIR is essential: NVRTC at runtime resolves <deep_gemm/...> includes
@@ -354,6 +347,11 @@ setup(
         "(no TensorRT-LLM dependency)"
     ),
     packages=find_packages(),
+    package_data={
+        "tllm_linear_lite.ops.fused.svdquant_nvfp4.cutedsl": [
+            "VENDORED.md",
+        ],
+    },
     ext_modules=ext_modules,
     cmdclass={"build_ext": BuildExtension, "build_py": _BuildPyVendorTrtllmGen},
     python_requires=">=3.10",

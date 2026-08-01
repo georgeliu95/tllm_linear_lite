@@ -7,6 +7,22 @@ import subprocess
 from pathlib import Path
 
 
+def default_cuda_architectures(
+    enable_fp4: bool,
+    enable_trtllm_gen: bool,
+) -> tuple[str, ...]:
+    """Return the CUDA targets for an unconfigured extension build."""
+    hopper = "9.0a" if enable_fp4 else "9.0"
+    architectures = ("8.9", hopper)
+    if enable_fp4:
+        architectures += ("10.0a", "12.0a")
+    if enable_trtllm_gen:
+        architectures += tuple(
+            arch for arch in ("10.0a", "10.3a") if arch not in architectures
+        )
+    return architectures
+
+
 def _version_pair(version: str) -> tuple[int, int]:
     parts = version.split(".")
     return int(parts[0]), int(parts[1])
