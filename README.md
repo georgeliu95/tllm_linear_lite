@@ -1,6 +1,6 @@
 # tllm_linear_lite
 
-Standalone CUDA operators for quantized Linear and fused elementwise pipelines, extracted from [TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM) with **no TensorRT-LLM dependency**. Includes FP4 quantization, NVFP4 GEMM (CuTe DSL + CUTLASS + cuBLASLt + CUDA core + optional TRTLLMGen/FlashInfer), FP8 block-scale quantization/GEMM, single-kernel CUDA amax/global_scale prologue, and fused Wan Q/K rotary embedding.
+Standalone CUDA operators for quantized Linear and fused elementwise pipelines, extracted from [TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM) with **no TensorRT-LLM dependency**. Includes FP4 quantization, an opt-in fused amax/global_scale + FP4 path, NVFP4 GEMM (CuTe DSL + CUTLASS + cuBLASLt + CUDA core + optional TRTLLMGen/FlashInfer), FP8 block-scale quantization/GEMM, single-kernel CUDA amax/global_scale prologue, and fused Wan Q/K rotary embedding.
 
 ## Provided Ops
 
@@ -9,6 +9,7 @@ Standalone CUDA operators for quantized Linear and fused elementwise pipelines, 
 | Op | Signature | Description |
 |----|-----------|-------------|
 | `torch.ops.tllm_linear_lite.fp4_quantize` | `(input, globalScale?, sfVecSize, sfUseUE8M0=False, isSfSwizzledLayout=True, kernelVersion=1, scaleRule=0) -> (Tensor, Tensor)` | Block-wise FP4 (E2M1) quantization with FP8 E4M3 scale factors; `AUTO` selects LDG or `TMA_GENERIC` on SM120 by workload size, while `TMA_SM120_OPT` is an explicit profiling/optimization path |
+| `torch.ops.tllm_linear_lite.fp4_quantize_fused` | `(input, sfVecSize, sfUseUE8M0=False, isSfSwizzledLayout=True, scaleRule=0, quantRange=2688, eps=1e-12, testMaxActiveBlocks=0, forceV2=0) -> (Tensor, Tensor, Tensor)` | Explicit Blackwell fused amax/global_scale + FP4 quantization; returns packed values, scale factors, and `[amax, global_scale]`, with an occupancy- and architecture-safe fallback to the split path |
 | `torch.ops.tllm_linear_lite.calculate_nvfp4_global_scale` | `(input, tokensPerBatch?) -> Tensor` | Per-token global scale computation for NVFP4 |
 | `torch.ops.tllm_linear_lite.calculate_global_amax` | `(input, quantRange=0, eps=1e-12) -> Tensor` | Single-kernel global amax + optional fused global_scale (last-block reduction) |
 | `torch.ops.tllm_linear_lite.fp8_blockscale_quantize_1x128` | `(input, sf_layout=0, use_ue8m0=False) -> (Tensor, Tensor)` | FP8 E4M3 activation quantization with 1x128 FP32 block scales |
@@ -40,6 +41,7 @@ Standalone CUDA operators for quantized Linear and fused elementwise pipelines, 
 | `nvfp4_gemm(...)` | `tllm_linear_lite.ops.gemm.nvfp4` | Unified static `heuristic`, empirical `autotune`, and explicit backend dispatch |
 | `clear_nvfp4_autotune_cache()` / `get_nvfp4_autotune_selections()` | `tllm_linear_lite.ops.gemm.nvfp4.autotune` | Reset or inspect per-device/shape empirical backend selections |
 | `fp4_quantize(...)` | `tllm_linear_lite.ops.quantize` | Unified quantize wrapper (`backend="tllm"` or optional `backend="fouroversix"`) |
+| `fp4_quantize_fused(...)` | `tllm_linear_lite.ops.quantize` | Opt-in fused amax/global_scale + FP4 wrapper; returns `(packed, scales, amax, global_scale)` and is not selected by the default quantize or Linear policy |
 | `calculate_nvfp4_global_scale(...)` | `tllm_linear_lite.ops.quantize` | Per-token / global NVFP4 scale (Python wrapper over C++ op) |
 | `CuteDSLNVFP4Runner` | `tllm_linear_lite.ops.gemm.nvfp4.backends.cutedsl.runner` | CuTe DSL JIT runner for datacenter Blackwell SM100/103 (bf16 output) |
 | `Sm121NVFP4Runner` | `tllm_linear_lite.ops.gemm.nvfp4.backends.cutedsl.sm121_runner` | CuTe DSL JIT runner for consumer Blackwell SM120/121 (bf16 output) |
@@ -160,7 +162,7 @@ one to match its validated production call site.
 ```python
 import torch
 import tllm_linear_lite  # loads CUDA extension, registers ops
-from tllm_linear_lite.ops.quantize import fp4_quantize
+from tllm_linear_lite.ops.quantize import fp4_quantize, fp4_quantize_fused
 
 x = torch.randn(4096, 4096, device="cuda", dtype=torch.bfloat16)
 
@@ -169,6 +171,12 @@ fp4_packed, scale_factors = fp4_quantize(x)
 
 # Adaptive 4/6 block scaling (native CUDA, no fouroversix dependency)
 fp4_packed, scale_factors = fp4_quantize(x, scale_rule="mse")  # or "mae", "abs_max"
+
+# Explicit opt-in fused prologue + quantize. The regular fp4_quantize API and
+# NVFP4DynamicLinear deliberately keep the measured split path as their default.
+# Unsupported architectures or insufficient fused-kernel occupancy fall back
+# internally while preserving the same result.
+fp4_fused, sf_fused, amax, global_scale_fused = fp4_quantize_fused(x)
 
 # With fouroversix backend (optional dependency, adaptive block scaling)
 # qt = fp4_quantize(x, backend="fouroversix")  # returns QuantizedTensor
@@ -505,6 +513,7 @@ python tests/test_prologue.py                        # prologue (amax) correctne
 python tests/test_prologue.py --tune                 # sweep M to find optimal implementation
 python tests/test_quantize.py                        # quantize correctness + perf
 python tests/test_quantize.py --scale-rule mse       # adaptive 4/6 standalone benchmark
+python -m pytest -q tests/test_fused_quantize_contract.py tests/test_fused_quantize_gpu.py
 python -m unittest tests.test_sm120_quantize_contract # CPU-only SM120 source contracts
 compute-sanitizer --tool memcheck python tests/test_quantize.py --tma-linear-tail-check
 python -m unittest tests.test_wan_qk_rope            # fused Wan RoPE source + CUDA correctness
@@ -544,6 +553,7 @@ Derived from `tensorrt_llm/kernels/quantization.*`:
 - **Added** FourOverSix adaptive 4/6 kernel (`opt_quantize_with_block_size_adaptive`): per-block fake-quant at r=6 and r=4, picks lower error (MSE/MAE/ABS_MAX); streaming design, ~40 R32 registers (launch_bounds 512×3)
 - **Added** SM120 NVFP4 production dispatch: `AUTO` uses native 256-bit LDG for aligned smaller workloads (with an alignment-safe fallback) and the four-stage, warp-specialized `TMA_GENERIC` kernel for large workloads. Explicit `TMA_SM120_OPT` retains incremental SF/output pointers, two-row preload, and L1 no-allocate packed-value stores for profiling and further tuning without changing the default dispatcher.
 - **Added** `computeGlobalAmaxKernel` (single-kernel prologue): last-block reduction pattern — each CTA computes per-block amax via float4 load + `blockReduceMaxV2`, last CTA reduces all partials and writes both amax and `quantRange/amax`. No zero-init, no extra kernels, pre-allocated buffers. ~9 us raw / ~12 us end-to-end on B200 for M=128 K=6144.
+- **Added** opt-in `fp4_quantize_fused`: Blackwell-only two-phase amax/global_scale + FP4 kernels with per-device occupancy checks, per-device/per-stream workspaces, adaptive scale-rule support, and a split-path fallback. It is intentionally excluded from the default quantize and `NVFP4DynamicLinear` policies because the measured fused implementation is not consistently faster.
 - **Added** FP8 block-scale quantize (`fp8_blockscale_quantize_op.cu`): activation 1x128 FP8 E4M3 with row-major or deep_gemm scale layouts, plus weight 128x128 FP8 E4M3 scales shared by all FP8 backends. Host-side checks reject SM<89 before launching the guarded kernels.
 - See comment blocks at top of each `.h` / `.cuh` / `.cu` file for detailed diff
 
@@ -580,6 +590,7 @@ See comment blocks at top of each file for detailed diff from TRT-LLM originals.
 ## Roadmap
 
 - [x] `fp4_quantize` -- NVFP4 block quantization (CUDA kernel)
+- [x] `fp4_quantize_fused` -- opt-in Blackwell amax/global_scale + FP4 quantization with safe split fallback
 - [x] `calculate_nvfp4_global_scale` -- Per-token global scale (CUDA kernel)
 - [x] `cuda_prologue` -- Single-kernel fused amax + global_scale (CUDA last-block reduction, ~12 us on B200, replaces triton_amax as default)
 - [x] `triton_amax` -- Global amax reduction (Triton kernel, legacy)
@@ -596,7 +607,7 @@ See comment blocks at top of each file for detailed diff from TRT-LLM originals.
 - [x] Optional fouroversix wrapper -- `tllm_linear_lite.ops.quantize.fp4_quantize(..., backend="fouroversix")`
 - [x] **SM120 quantize dispatch** -- `kernelVersion=1` (`AUTO`) selects the native 256-bit LDG kernel or warp-specialized `TMA_GENERIC` by measured workload size; `kernelVersion=2` forces `TMA_GENERIC`, and `kernelVersion=3` selects `TMA_SM120_OPT`; FP16/BF16→FP4 with NVFP4 E4M3 scales
 - [x] **FourOverSix adaptive 4/6 in native CUDA** -- `fp4_quantize(x, scale_rule="mse"|"mae"|"abs_max")` runs streaming adaptive kernel (`opt_quantize_with_block_size_adaptive`) that fake-quants each block at r=6 and r=4, picks lower error; uses `encode_scale=1536/amax`; `scaleRule` param plumbed through C++ dispatch and PyTorch op
-- [x] End-to-end NVFP4 Linear -- `NVFP4DynamicLinear` fused quantize + GEMM `nn.Module` (tllm + fouroversix quant backends)
+- [x] End-to-end NVFP4 Linear -- `NVFP4DynamicLinear` dynamic activation quantize + GEMM `nn.Module` (tllm + fouroversix quant backends; split quantize remains the default)
 - [x] FP8 block-scale quantize -- 1x128 activation scales and 128x128 weight scales
 - [x] FP8 block-scale GEMM -- cuBLASLt, SM89, and SM90 deep_gemm backends
 - [x] FP8BlockScaleDynamicLinear -- dynamic activation quantize + FP8 GEMM `nn.Module`

@@ -98,6 +98,14 @@ static_assert(static_cast<int>(FP4QuantizationKernel::AUTO) == 1);
 static_assert(static_cast<int>(FP4QuantizationKernel::TMA_GENERIC) == 2);
 static_assert(static_cast<int>(FP4QuantizationKernel::TMA_SM120_OPT) == 3);
 
+enum class AdaptiveScaleRule
+{
+    NONE = 0,
+    MSE = 1,
+    MAE = 2,
+    ABS_MAX = 3,
+};
+
 template <typename T, int SF_VEC_SIZE = 16>
 void invokeFP4Quantization(int b, int m, int n, T const* input, float const* globalScale, int64_t* output,
     int32_t* SFOuput, bool useUE8M0, QuantizationSFLayout layout, int multiProcessorCount, cudaStream_t stream = 0,
@@ -125,6 +133,16 @@ void computeGlobalAmax(int m, int n, T const* input,
     float* blockMaxBuf, float* output, int* retirementCount,
     float quantRange, float eps,
     int multiProcessorCount, cudaStream_t stream = 0);
+
+template <typename T, int SF_VEC_SIZE = 16>
+bool invokeFusedPrologueQuantization(int m, int n, T const* input, float quantRange, float eps, int64_t* output,
+    int32_t* SFOutput, bool useUE8M0, QuantizationSFLayout layout, int multiProcessorCount, float* blockMaxBuf,
+    int* retirementCount, float* globalScaleOut, cudaStream_t stream = 0, int testMaxActiveBlocks = 0);
+
+template <typename T, int SF_VEC_SIZE = 16, AdaptiveScaleRule Rule = AdaptiveScaleRule::NONE>
+bool invokeFusedPrologueQuantizationV2(int m, int n, T const* input, float quantRange, float eps, int64_t* output,
+    int32_t* SFOutput, QuantizationSFLayout layout, int multiProcessorCount, float* blockMaxBuf,
+    int* retirementCount, float* globalScaleOut, cudaStream_t stream = 0, int testMaxActiveBlocks = 0);
 
 } // namespace kernels
  

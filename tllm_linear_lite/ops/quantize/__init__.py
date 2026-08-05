@@ -25,6 +25,7 @@ tllm_linear_lite.ops.quantize: FP4 quantization with optional fouroversix backen
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import logging
 from typing import Any, Tuple, Union
 
@@ -32,17 +33,23 @@ import torch
 
 logger = logging.getLogger(__name__)
 _FOUROVERSIX_IMPORT_ERROR: Exception | None = None
+fouroversix: Any = None
+QuantizationConfig: Any = None
+_fouroversix_quantize_to_fp4: Any = None
 
 # Optional fouroversix: defaults to MSE-based four-over-six scale selection.
 try:
-    import fouroversix
-    from fouroversix import QuantizationConfig, quantize_to_fp4 as _fouroversix_quantize_to_fp4
+    import fouroversix as _fouroversix
+    from fouroversix import (
+        QuantizationConfig as _QuantizationConfig,
+        quantize_to_fp4 as _quantize_to_fp4,
+    )
 
+    fouroversix = _fouroversix
+    QuantizationConfig = _QuantizationConfig
+    _fouroversix_quantize_to_fp4 = _quantize_to_fp4
     FOUROVERSIX_AVAILABLE = True
-except Exception as exc:
-    fouroversix = None  # type: ignore[assignment]
-    _fouroversix_quantize_to_fp4 = None
-    QuantizationConfig = None  # type: ignore[misc, assignment]
+except (ImportError, OSError, RuntimeError) as exc:
     FOUROVERSIX_AVAILABLE = False
     _FOUROVERSIX_IMPORT_ERROR = exc
     logger.warning(
@@ -64,6 +71,28 @@ _SCALE_RULE_MAP = {
 _TLLM_QUANT_RANGE = 6.0 * 448.0  # 2688
 # FourOverSix adaptive: max_e2m1=6, max_e4m3=256 → encode_scale = 1536/amax
 _FOUROVERSIX_QUANT_RANGE = 6.0 * 256.0  # 1536
+
+
+@dataclass(slots=True)  # noqa: MUTABLE_OK -- exceptions own traceback state.
+class Nvfp4ScaleRuleError(ValueError):
+    """An unsupported native NVFP4 scale rule was requested."""
+
+    requested: str
+    available: tuple[str, ...]
+
+    def __str__(self) -> str:
+        return f"scale_rule must be one of {list(self.available)}, got {self.requested!r}"
+
+
+@dataclass(slots=True)  # noqa: MUTABLE_OK -- exceptions own traceback state.
+class Nvfp4BackendError(ValueError):
+    """An unsupported FP4 quantization backend was requested."""
+
+    requested: str
+    available: tuple[str, ...]
+
+    def __str__(self) -> str:
+        return f"backend must be one of {list(self.available)}, got {self.requested!r}"
 
 
 def fp4_quantize(
@@ -97,9 +126,9 @@ def fp4_quantize(
     if backend == "tllm":
         scale_rule_int = _SCALE_RULE_MAP.get(scale_rule)
         if scale_rule_int is None:
-            raise ValueError(
-                f"Unknown scale_rule: {scale_rule!r}. "
-                f"Choose from {list(_SCALE_RULE_MAP.keys())}."
+            raise Nvfp4ScaleRuleError(
+                requested=scale_rule,
+                available=tuple(_SCALE_RULE_MAP),
             )
 
         is_adaptive = scale_rule_int != 0
@@ -134,7 +163,47 @@ def fp4_quantize(
             config = QuantizationConfig()
         return _fouroversix_quantize_to_fp4(x, config=config)
 
-    raise ValueError(f"Unknown backend: {backend}. Use 'tllm' or 'fouroversix'.")
+    raise Nvfp4BackendError(
+        requested=backend,
+        available=("tllm", "fouroversix"),
+    )
+
+
+def fp4_quantize_fused(
+    x: torch.Tensor,
+    *,
+    scale_rule: str = "static_6",
+    swizzled: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Explicitly fuse global amax, global scale, and NVFP4 quantization.
+
+    This opt-in API is not selected by :func:`fp4_quantize` or the dynamic
+    NVFP4 Linear policy. On unsupported hardware, the CUDA op preserves the
+    same result by falling back to the existing split implementation.
+    """
+    scale_rule_int = _SCALE_RULE_MAP.get(scale_rule)
+    if scale_rule_int is None:
+        raise Nvfp4ScaleRuleError(
+            requested=scale_rule,
+            available=tuple(_SCALE_RULE_MAP),
+        )
+
+    is_adaptive = scale_rule_int != 0
+    quant_range = _FOUROVERSIX_QUANT_RANGE if is_adaptive else _TLLM_QUANT_RANGE
+    packed, scale_factors, amax_scale = (
+        torch.ops.tllm_linear_lite.fp4_quantize_fused(
+            x,
+            16,
+            False,
+            swizzled,
+            scale_rule_int,
+            quant_range,
+            1e-12,
+            0,
+            0,
+        )
+    )
+    return packed, scale_factors, amax_scale[0], amax_scale[1]
 
 
 def calculate_nvfp4_global_scale(
@@ -156,6 +225,7 @@ from tllm_linear_lite.ops.quantize.fp8_blockscale import (
 __all__ = [
     "FOUROVERSIX_AVAILABLE",
     "fp4_quantize",
+    "fp4_quantize_fused",
     "calculate_nvfp4_global_scale",
     "fp8_blockscale_quantize_act",
     "fp8_blockscale_quantize_weight",
